@@ -48,6 +48,17 @@ grafana_update_dashboard:
 
 V2 использует GET → clone → PUT → обязательный GET по /apis/dashboard.grafana.app/v2beta1/namespaces/{namespace}/dashboards/{name}. Сохраняются resourceVersion, status и непрозрачные поля. Конфликт 409 не повторяется автоматически; успешный PUT с неудачным GET явно сообщает неизвестный итог и требует чтения до повтора. Валидатор проверяет ASCII slug вкладок и канонические ElementReference.name против spec.elements.
 
-Все generic classic сохранения проходят защиту в GrafanaClient.createDashboard: TabsLayout в payload запрещён; при uid сначала читается raw V2 и проверяется layout. При недоступном/неполном V2 запись существующего UID запрещена. V2 404 допускает создание стабильного UID только после classic GET 404. Запись существующего id без uid запрещена. Для orgId=1 используется namespace default, для остальных org-{orgId}. Для V2 tools namespace указывается явно.
+Все generic classic сохранения проходят защиту в GrafanaClient.createDashboard: TabsLayout в payload запрещён; при uid сначала читается raw V2 и проверяется layout. При недоступном/неполном V2 запись существующего UID запрещена. V2 404 допускает создание стабильного UID только после classic GET 404. Запись существующего id без uid запрещена. На общей classic-границе numeric id исключается из отправки, а overwrite всегда принудительно false: ни отсутствие UID, ни новый UID, ни коллизия заголовка после preflight не разрешают серверу переназначить целевую доску. Существующие classic-доски обновляются по UID с текущей version; при конфликте требуется повторное чтение. Create tool по умолчанию передаёт overwrite=false; явно переданное true также не обходит границу клиента. Для orgId=1 используется namespace default, для остальных org-{orgId}. Для V2 tools namespace указывается явно.
 
 Ограничение: generic classic редактирование существующих dashboard на старой Grafana без V2 API теперь fail-closed. Создание нового dashboard остаётся доступно. Live совместимость namespace и прав токена проверяется при отдельной приёмке Lab.
+
+
+## Исправления двух P1 из независимого review
+
+В этой ветке исправлены обход classic-защиты через title overwrite и раскрытие диагностических данных в ошибках. Поставка пока не принята и не установлена.
+
+HTTP-ошибки больше не читают и не публикуют upstream body. Транспортные ошибки и ошибки чтения JSON/PNG заменяются локальными сообщениями без исходного cause. Динамический текст ошибок клиента очищается от точного активного ключа и Authorization/Bearer и ограничивается 512 символами. Ошибка readback сообщает неопределённый итог PUT, но не хранит исходный cause или body. Полезные данные успешного raw V2 GET остаются непрозрачными и возвращаются как раньше.
+
+Добавлен .github/workflows/ci.yml: Node 24.22.1, npm ci, typecheck, шесть затронутых тестовых файлов (включая create-dashboard), build и package smoke. В workflow нет secrets, live-проверок, публикации и release. Удалённый CI в этом проходе не запускался; push/PR не делались.
+
+Новый архив: .package-smoke/openclaw-grafana-lens-0.5.6.tgz. SHA256: 15b4f50c2eec50b7c39c753b154714f11299103b2351e827f07d3b487b5b76d7. Он заменяет прежний кандидат только после обновления pins/stage родителем. Read-only материалы независимого review не изменялись. Exact-import SDK fallback, SecretRef contract, V2 opaque fields и настройки отключённой телеметрии не менялись.

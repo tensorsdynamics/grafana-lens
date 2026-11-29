@@ -67,6 +67,7 @@ describe("GrafanaClient", () => {
     const body = JSON.parse(opts.body);
     expect(body.dashboard.title).toBe("Test Dashboard");
     expect(body.folderUid).toBe("folder1");
+    expect(body.overwrite).toBe(false);
     expect(result.uid).toBe("new-uid");
   });
 
@@ -494,7 +495,7 @@ describe("GrafanaClient", () => {
     );
   });
 
-  test("422 error includes body in message", async () => {
+  test("422 error provides safe validation guidance", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: false,
       status: 422,
@@ -636,12 +637,12 @@ describe("GrafanaClient", () => {
     );
   });
 
-  test("non-abort fetch errors are rethrown as-is", async () => {
+  test("non-abort fetch errors omit upstream diagnostics", async () => {
     fetchMock.mockRejectedValueOnce(new Error("ECONNREFUSED"));
 
     const client = new GrafanaClient({ url: "http://localhost:3000", apiKey: "test-key" });
     await expect(client.searchDashboards("test")).rejects.toThrow(
-      "ECONNREFUSED",
+      "Grafana request failed (transport)",
     );
   });
 

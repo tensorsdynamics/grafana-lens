@@ -1,0 +1,32 @@
+name: Plugin checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - name: Focused safety and dashboard tests
+        run: >-
+          npm test -- --run
+          src/grafana-client-safety.test.ts
+          src/grafana-client.test.ts
+          src/grafana-dashboard-v2.test.ts
+          src/tools/create-dashboard.test.ts
+          src/tools/get-dashboard.test.ts
+          src/tools/update-dashboard.test.ts
+      - run: npm run build
+      - run: npm run package:smoke

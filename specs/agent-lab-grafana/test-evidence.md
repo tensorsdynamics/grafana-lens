@@ -24,3 +24,27 @@
 ## Границы
 
 Установленный build SDK: openclaw 2026.7.1-2. Target core изучен по исходникам, но не запускался. Точная версия Node целевого Dockerfile 24.22.1 локально отсутствует; smoke выполнен на 24.18.0. Актуальная Grafana13, секреты, права, SSO и доставка в Agent Lab не проверены. Приёмку dirty patch эти проверки не подменяют.
+
+
+## Повтор после независимого review: два P1
+
+29.11.2026 выполнен только затронутый набор:
+
+```sh
+npm test -- --run src/grafana-client-safety.test.ts src/grafana-client.test.ts src/grafana-dashboard-v2.test.ts src/tools/create-dashboard.test.ts src/tools/get-dashboard.test.ts src/tools/update-dashboard.test.ts
+npm run typecheck
+npm run build
+NODE_BINARY=/home/aurora/.nvm/versions/node/v24.18.0/bin/node npm run package:smoke
+git diff --check
+sha256sum .package-smoke/openclaw-grafana-lens-0.5.6.tgz
+```
+
+Результат: 6 файлов, 190/190 тестов PASS; из них 24 новых теста в grafana-client-safety.test.ts. Остальные команды завершились с кодом 0. Полная карусель не запускалась.
+
+Проверены коллизии заголовков без UID, с новым UID и с существующим grid UID; исключение stale numeric id из POST; create tool с удалением id и явным overwrite=true; запрет POST для существующего TabsLayout. Все classic POST используют overwrite=false, сохраняя UID/version из запроса и не изменяя объект запроса на границе клиента.
+
+Синтетический credential marker проверен в HTTP 422/500, transport, JSON parse и PNG stream ошибках; также в GET raw V2 tool, render, readback и update_layout_v2 tool output. HTTP body вообще не читается. Ошибки не содержат marker, Authorization/Bearer, raw body или исходный cause. Динамические операции проверены на очистку точного активного ключа и ограничение длины. Readback по-прежнему сообщает outcome unknown; сравнение PUT подтверждает сохранение полного V2 ресурса с opaque metadata/spec/top-level полями.
+
+Package smoke: Node v24.18.0, 17 tools, selfContained=true, 94 файла. Новый tarball SHA256: 15b4f50c2eec50b7c39c753b154714f11299103b2351e827f07d3b487b5b76d7. Smoke сам вызывает npm pack --ignore-scripts после отдельного успешного build; runtime bare imports запрещены. При воспроизведении из чистого checkout сначала выполните npm ci и npm run build, либо npm pack (со сборкой через prepack), затем package:smoke.
+
+Добавлен минимальный CI workflow для Node 24.22.1 с теми же шестью файлами. Удалённый CI и точная Node 24.22.1 локально не запускались. Ранее выполненный parent base-smoke не заменяет проверку нового архива в целевом контейнере. Ни live API, ни SSH, ни установка/rollout, ни push/PR не выполнялись. Независимый review и его counterexample script оставлены без изменений; новые regression fixtures отражают исправленное поведение вместо прежних утверждений о наличии дефекта.

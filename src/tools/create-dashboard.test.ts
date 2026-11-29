@@ -77,7 +77,7 @@ describe("grafana_create_dashboard tool", () => {
     expect(createDashboardMock).toHaveBeenCalledTimes(1);
     const callArgs = createDashboardMock.mock.calls[0][0];
     expect(callArgs.dashboard.title).toBe("LLM Command Center");
-    expect(callArgs.overwrite).toBe(true);
+    expect(callArgs.overwrite).toBe(false);
 
     const parsed = JSON.parse(getTextContent(result));
     expect(parsed.uid).toBe("abc123");
