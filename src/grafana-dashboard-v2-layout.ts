@@ -39,34 +39,62 @@ export function slugifyTabsLayoutTitle(title: string): string {
   return title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
-function readElementReferenceName(node: Record<string, unknown>): string | undefined {
-  const spec = isRecord(node.spec) ? node.spec : undefined;
-  const candidates = [spec?.name, spec?.elementName, node.name];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim() !== "") return candidate;
+function readElementReferenceName(
+  node: Record<string, unknown>,
+  path: string,
+): string {
+  const name = node.name;
+  if (typeof name !== "string" || name.trim() === "" || name !== name.trim()) {
+    throw new Error(
+      `ElementReference at ${path} must have a non-empty canonical top-level string name; ` +
+      "spec.name/spec.elementName fallback shapes are not supported.",
+    );
   }
-  return undefined;
+  return name;
 }
 
 function extractExistingElementNames(elements: unknown): Set<string> {
   const names = new Set<string>();
 
-  if (Array.isArray(elements)) {
-    for (const item of elements) {
-      if (isRecord(item) && typeof item.name === "string" && item.name.trim() !== "") {
-        names.add(item.name);
-      }
-    }
-    return names;
-  }
-
   if (!isRecord(elements)) return names;
 
-  for (const [key, value] of Object.entries(elements)) {
-    if (key.trim() !== "") names.add(key);
-    if (isRecord(value) && typeof value.name === "string" && value.name.trim() !== "") {
-      names.add(value.name);
+  const normalizedKeys = new Map<string, string>();
+  for (const [key] of Object.entries(elements)) {
+    const normalizedKey = key.trim();
+    const firstKey = normalizedKeys.get(normalizedKey);
+    if (firstKey !== undefined) {
+      throw new Error(
+        `spec.elements contains duplicate normalized key ${JSON.stringify(normalizedKey)} ` +
+        `(from keys ${JSON.stringify(firstKey)} and ${JSON.stringify(key)}).`,
+      );
     }
+    normalizedKeys.set(normalizedKey, key);
+  }
+
+  for (const [key, value] of Object.entries(elements)) {
+    if (key === "" || key !== key.trim()) {
+      throw new Error(`spec.elements key ${JSON.stringify(key)} is not canonical.`);
+    }
+    if (names.has(key)) {
+      throw new Error(`spec.elements contains duplicate normalized key ${JSON.stringify(key)}.`);
+    }
+    if (!isRecord(value)) {
+      throw new Error(`spec.elements.${key} must be an object element definition.`);
+    }
+    if ("name" in value) {
+      const nestedName = value.name;
+      if (
+        typeof nestedName !== "string" ||
+        nestedName === "" ||
+        nestedName !== nestedName.trim() ||
+        nestedName !== key
+      ) {
+        throw new Error(
+          `spec.elements.${key}.name must be a non-empty canonical string matching the object key "${key}".`,
+        );
+      }
+    }
+    names.add(key);
   }
 
   return names;
@@ -136,12 +164,7 @@ export function validateDashboardV2Layout(
     }
 
     if (node.kind === "ElementReference") {
-      const name = readElementReferenceName(node);
-      if (name) {
-        elementReferenceNames.push(name);
-      } else {
-        warnings.push(`ElementReference at ${path} has no string spec.name; skipped.`);
-      }
+      elementReferenceNames.push(readElementReferenceName(node, path));
     }
 
     for (const [key, value] of Object.entries(node)) {

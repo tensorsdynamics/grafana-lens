@@ -145,7 +145,7 @@ export function createGetDashboardToolFactory(registry: GrafanaClientRegistry) {
     name: "grafana_get_dashboard",
     label: "Get Dashboard",
     description: [
-      "Get a summary of a Grafana dashboard.",
+      "Get a summary of a Grafana dashboard. Set rawV2=true with namespace and name to retrieve the full V2 resource, preserving TabsLayout and queries.",
       "WORKFLOW: Use to inspect dashboard structure — find panel IDs for grafana_share_dashboard,",
       "understand what queries a dashboard uses, or verify a dashboard was created correctly.",
       "Set audit=true to dry-run each panel's queries and check which return data vs broken (replaces N separate grafana_query calls).",
@@ -160,6 +160,9 @@ export function createGetDashboardToolFactory(registry: GrafanaClientRegistry) {
           type: "string",
           description: "Dashboard UID (from grafana_create_dashboard or grafana_search result)",
         },
+        rawV2: { type: "boolean", description: "Return the authoritative raw V2 resource; requires namespace and name. No query execution." },
+        namespace: { type: "string", description: "V2 namespace, usually default for org 1" },
+        name: { type: "string", description: "V2 dashboard resource name" },
         compact: {
           type: "boolean",
           description: "Return minimal response — panel titles and types only, no queries or metadata. Use when reviewing multiple dashboards for an overview. Default: false",
@@ -170,10 +173,19 @@ export function createGetDashboardToolFactory(registry: GrafanaClientRegistry) {
             "Dry-run each panel's PromQL/LogQL query and report health: ok (has data), nodata (empty), error (query failed), skipped (no query or unsupported datasource). Replaces calling grafana_query per panel. Default: false",
         },
       },
-      required: ["uid"],
+      anyOf: [{ required: ["uid"] }, { required: ["rawV2", "namespace", "name"] }],
     },
     async execute(_toolCallId: string, params: Record<string, unknown>) {
       const client = registry.get(readStringParam(params, "instance"));
+      if (params.rawV2 === true) {
+        try {
+          const namespace = readStringParam(params, "namespace", { required: true });
+          const name = readStringParam(params, "name", { required: true });
+          return jsonResult({ status: "success", resource: await client.getDashboardV2(namespace, name) });
+        } catch (err) {
+          return jsonResult({ error: `Failed to get raw V2 dashboard: ${err instanceof Error ? err.message : String(err)}` });
+        }
+      }
       const uid = readStringParam(params, "uid", { required: true, label: "Dashboard UID" });
       const compact = typeof params.compact === "boolean" ? params.compact : false;
       const audit = typeof params.audit === "boolean" ? params.audit : false;

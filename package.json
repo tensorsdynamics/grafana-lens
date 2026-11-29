@@ -68,13 +68,14 @@
   ],
   "scripts": {
     "prebuild": "node scripts/write-version.mjs",
-    "build": "tsc",
+    "build": "tsc --emitDeclarationOnly && node scripts/build.mjs",
     "prepack": "npm run build",
     "prepublishOnly": "npm run build && npm test -- --run",
     "pretest": "node scripts/write-version.mjs",
     "test": "vitest",
     "pretypecheck": "node scripts/write-version.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "package:smoke": "node scripts/package-smoke.mjs"
   },
   "repository": {
     "type": "git",
@@ -90,7 +91,11 @@
     "openclaw.plugin.json",
     "README.md"
   ],
-  "dependencies": {
+  "devDependencies": {
+    "ajv": "^8.18.0",
+    "openclaw": "2026.7.1-2",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/api-logs": "^0.57.0",
     "@opentelemetry/exporter-logs-otlp-http": "^0.57.0",
@@ -100,26 +105,30 @@
     "@opentelemetry/sdk-logs": "^0.57.0",
     "@opentelemetry/sdk-metrics": "^1.30.0",
     "@opentelemetry/sdk-trace-base": "^1.30.0",
-    "@opentelemetry/semantic-conventions": "^1.28.0"
-  },
-  "devDependencies": {
-    "ajv": "^8.18.0",
-    "openclaw": "2026.7.1-2",
-    "typescript": "^5.7.0",
-    "vitest": "^3.0.0"
+    "@opentelemetry/semantic-conventions": "^1.28.0",
+    "esbuild": "0.27.3"
   },
   "peerDependencies": {
     "openclaw": ">=2026.5.0"
   },
   "openclaw": {
     "extensions": [
-      "./index.ts"
+      "./dist/index.js"
     ],
     "install": {
       "minHostVersion": ">=2026.5.0"
     },
     "compat": {
       "pluginApi": ">=2026.5.0"
+    }
+  },
+  "main": "./dist/index.js",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": true
     }
   }
 }

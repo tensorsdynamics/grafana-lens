@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
-import { resolveDiagnosticHooks } from "./sdk-compat.js";
+import { isExactMissingSdkImport, resolveDiagnosticHooks } from "./sdk-compat.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
@@ -47,12 +47,12 @@ describe("resolveDiagnosticHooks logger plumbing", () => {
           "openclaw/plugin-sdk/diagnostic-runtime",
         );
         const { onInternalDiagnosticEvent: _drop, ...rest } = actual;
-        return rest;
+        return { ...rest, onInternalDiagnosticEvent: undefined, registerLogTransport: undefined };
       });
       vi.doMock("openclaw/plugin-sdk", async () => {
         const actual = await vi.importActual<Record<string, unknown>>("openclaw/plugin-sdk");
         const { onInternalDiagnosticEvent: _drop2, ...rest } = actual;
-        return rest;
+        return { ...rest, onInternalDiagnosticEvent: undefined, registerLogTransport: undefined };
       });
       try {
         const mod = await import("./sdk-compat.js");
@@ -74,7 +74,7 @@ describe("resolveDiagnosticHooks logger plumbing", () => {
   );
 
   it.skipIf(!openclawInstalled)(
-    "warns with path and 'failed:' when a subpath import fails, then falls through",
+    "rejects evaluation/transitive import failures without fallback",
     async () => {
       vi.resetModules();
       vi.doMock("openclaw/plugin-sdk/diagnostic-runtime", () => {
@@ -85,19 +85,24 @@ describe("resolveDiagnosticHooks logger plumbing", () => {
       try {
         const mod = await import("./sdk-compat.js");
         const logger = { warn: vi.fn(), debug: vi.fn() };
-        const hooks = await mod.resolveDiagnosticHooks(logger);
-
-        expect(logger.warn).toHaveBeenCalled();
-        const warnLine = logger.warn.mock.calls[0]?.[0] as string | undefined;
-        expect(warnLine).toContain("openclaw/plugin-sdk/diagnostic-runtime");
-        expect(warnLine).toContain("failed:");
-        // vitest wraps the factory throw, hiding the original .code; we assert
-        // the path + "failed:" are surfaced — that's the actionable triage data.
-        expect(typeof hooks.onDiagnosticEvent).toBe("function");
+        await expect(mod.resolveDiagnosticHooks(logger)).rejects.toThrow();
       } finally {
         vi.doUnmock("openclaw/plugin-sdk/diagnostic-runtime");
         vi.resetModules();
       }
     },
   );
+});
+
+
+describe("exact SDK fallback boundary", () => {
+  const entry = "openclaw/plugin-sdk/secret-input-runtime";
+  it("allows only missing exact subpath or entry file", () => {
+    expect(isExactMissingSdkImport({ code: "ERR_PACKAGE_PATH_NOT_EXPORTED", message: "Package subpath './plugin-sdk/secret-input-runtime' is not defined by exports" }, entry)).toBe(true);
+    expect(isExactMissingSdkImport({ code: "ERR_MODULE_NOT_FOUND", url: "file:///app/node_modules/openclaw/dist/plugin-sdk/secret-input-runtime.js" }, entry)).toBe(true);
+    expect(isExactMissingSdkImport({ code: "ERR_MODULE_NOT_FOUND", url: "file:///app/node_modules/openclaw/dist/transitive.js" }, entry)).toBe(false);
+    expect(isExactMissingSdkImport({ code: "ERR_MODULE_NOT_FOUND", message: "Cannot find package missing-dependency" }, entry)).toBe(false);
+    expect(isExactMissingSdkImport({ code: "ERR_PACKAGE_PATH_NOT_EXPORTED", message: "Package subpath './plugin-sdk/config-runtime' is not defined" }, entry)).toBe(false);
+    expect(isExactMissingSdkImport(new Error("evaluation failed"), entry)).toBe(false);
+  });
 });

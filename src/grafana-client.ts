@@ -26,6 +26,29 @@ export type GrafanaClientOptions = {
   orgId?: number;
 };
 
+/**
+ * The PUT completed, but the mandatory GET readback did not. The server may
+ * have applied the update, so callers must verify with a read-only GET before
+ * retrying instead of reporting a definite update failure.
+ */
+export class DashboardV2ReadbackError extends Error {
+  readonly putSucceeded = true;
+  readonly namespace: string;
+  readonly dashboardName: string;
+
+  constructor(namespace: string, dashboardName: string, cause: unknown) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `V2 dashboard PUT succeeded but mandatory GET readback failed for ${namespace}/${dashboardName}; ` +
+      `update outcome is unknown and requires read-only verification: ${reason}`,
+      { cause },
+    );
+    this.name = "DashboardV2ReadbackError";
+    this.namespace = namespace;
+    this.dashboardName = dashboardName;
+  }
+}
+
 export type DashboardCreateRequest = {
   dashboard: Record<string, unknown>;
   folderUid?: string;
@@ -336,8 +359,10 @@ export class GrafanaClient {
   private baseUrl: string;
   private headers: Record<string, string>;
   private url: string;
+  private dashboardNamespace: string;
 
   constructor(opts: GrafanaClientOptions) {
+    this.dashboardNamespace = !opts.orgId || opts.orgId === 1 ? "default" : `org-${opts.orgId}`;
     this.baseUrl = opts.url;
     this.url = opts.url;
     this.headers = {
@@ -386,6 +411,28 @@ export class GrafanaClient {
    * update_dashboard tool calls under the hood.
    */
   async createDashboard(req: DashboardCreateRequest): Promise<DashboardCreateResponse> {
+    // Never let classic API flatten an existing V2 dashboard. A failed
+    // preflight is not proof that classic writes are safe.
+    if (req.dashboard.id && !req.dashboard.uid) throw new Error("Existing dashboard requires uid for V2 safety preflight.");
+    if (containsTabsLayout(req.dashboard)) {
+      throw new Error("TabsLayout requires the V2 resource API; classic dashboard writes are forbidden.");
+    }
+    if (typeof req.dashboard.uid === "string" && req.dashboard.uid) {
+      const path = this.buildDashboardV2Path(this.dashboardNamespace, req.dashboard.uid);
+      const probe = await this.fetchWithTimeout(`${this.baseUrl}/${path}`, { method: "GET", headers: this.headers });
+      if (probe.ok) {
+        const raw = await probe.json();
+        if (!raw?.spec || !raw.spec.layout) throw new Error("Cannot verify V2 layout; classic write refused.");
+        if (containsTabsLayout(raw.spec.layout)) throw new Error("Existing TabsLayout requires update_layout_v2; classic write refused.");
+      } else if (probe.status === 404) {
+        // A stable UID may be a new dashboard. Only confirmed nonexistence
+        // permits creation when the V2 item is missing.
+        const classic = await this.fetchWithTimeout(`${this.baseUrl}/api/dashboards/uid/${encodeURIComponent(req.dashboard.uid)}`, { method: "GET", headers: this.headers });
+        if (classic.status !== 404) throw new Error("Cannot verify existing dashboard V2 layout; classic write refused.");
+      } else {
+        throw new Error(`Cannot verify V2 layout (HTTP ${probe.status}); classic write refused.`);
+      }
+    }
     const res = await this.fetchWithTimeout(`${this.baseUrl}/api/dashboards/db`, {
       method: "POST",
       headers: this.headers,
@@ -506,7 +553,11 @@ export class GrafanaClient {
       throw this.classifyError(`replace V2 dashboard ${namespace}/${name}`, res.status, body);
     }
 
-    return this.getDashboardV2(namespace, name);
+    try {
+      return await this.getDashboardV2(namespace, name);
+    } catch (err) {
+      throw new DashboardV2ReadbackError(namespace, name, err);
+    }
   }
 
   /**
@@ -1335,4 +1386,12 @@ export function parseDateMathToMs(time: string): number {
 /** Escape special regex characters in user input for safe use in Prometheus match[] selectors. */
 export function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+
+// Inspect nested layouts as well as a direct V2 spec. Does not mutate input.
+function containsTabsLayout(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (!Array.isArray(value) && (value as Record<string, unknown>).kind === "TabsLayout") return true;
+  return Object.values(value).some(containsTabsLayout);
 }

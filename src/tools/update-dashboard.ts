@@ -1,12 +1,14 @@
 /**
  * grafana_update_dashboard tool
  *
- * Six operations in one tool:
+ * Eight operations in one tool:
  *   - add_panel: Add a new panel with auto-layout + query validation
  *   - remove_panel: Remove a panel by ID or title
  *   - update_panel: Merge updates into an existing panel + query validation
  *   - update_metadata: Change title, description, tags, time range, refresh
  *   - update_layout_v2: Replace only spec.layout on a Grafana Dashboard API V2 resource
+ *   - upsert_elements: Create or replace spec.elements entries on a Grafana Dashboard API V2 resource
+ *   - update_variables_v2: Replace only spec.variables on a Grafana Dashboard API V2 resource
  *   - delete: Permanently remove a dashboard
  *
  * Uses the same POST /api/dashboards/db endpoint as create-dashboard,
@@ -17,8 +19,10 @@
  * is informational, included as a queryValidation object in the response.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { jsonResult, readStringParam, readNumberParam } from "../sdk-compat.js";
 import { GrafanaClientRegistry } from "../grafana-client-registry.js";
+import { DashboardV2ReadbackError } from "../grafana-client.js";
 import type { GrafanaClient } from "../grafana-client.js";
 import { validateDashboardV2Layout } from "../grafana-dashboard-v2-layout.js";
 import { instanceProperties } from "./instance-param.js";
@@ -55,10 +59,14 @@ export function createUpdateDashboardToolFactory(registry: GrafanaClientRegistry
       "Use 'remove_panel' to delete a panel by ID or title. Use 'update_panel' to merge changes into a panel.",
       "Use 'update_metadata' to change title, description, tags, time range, or auto-refresh.",
       "Use 'update_layout_v2' to replace only spec.layout on a Grafana Dashboard API V2 resource by namespace/name, with tab slug and ElementReference validation.",
+      "Use 'upsert_elements' to create or replace spec.elements entries on a Grafana Dashboard API V2 resource by namespace/name, preserving opaque fields and validating the current layout against the merged elements.",
+      "Use 'update_variables_v2' to replace only spec.variables on a Grafana Dashboard API V2 resource by namespace/name, validating variable kind/spec/name fields while preserving all other resource fields.",
       "Use 'delete' to permanently remove a dashboard (cannot be undone — confirm with user first).",
-      "Returns the updated dashboard URL and a summary of changes for classic updates, or the raw V2 readback plus compact audit metadata for update_layout_v2.",
+      "Returns the updated dashboard URL and a summary of changes for classic updates, or the raw V2 readback plus compact audit metadata for V2 operations.",
       "For add_panel and update_panel (when targets change), PromQL queries are dry-run and a queryValidation object is included: {valid, error?, sampleValue?} per target. The panel is always saved — validation is informational.",
       "For update_layout_v2, pass namespace, name, and layout; audit defaults to true and returns compact tab slug / ElementReference checks.",
+      "For upsert_elements, pass namespace, name, and a non-empty elements object keyed by element name; the tool validates the current V2 layout against the merged elements before PUT.",
+      "For update_variables_v2, pass namespace, name, and a non-empty variables array of opaque objects with string kind and object spec.name; audit defaults to true and returns variable names, kinds, and count.",
     ].join(" "),
     parameters: {
       type: "object" as const,
@@ -70,7 +78,7 @@ export function createUpdateDashboardToolFactory(registry: GrafanaClientRegistry
         },
         operation: {
           type: "string",
-          enum: ["add_panel", "remove_panel", "update_panel", "update_metadata", "update_layout_v2", "delete"],
+          enum: ["add_panel", "remove_panel", "update_panel", "update_metadata", "update_layout_v2", "upsert_elements", "update_variables_v2", "delete"],
           description: "Operation to perform on the dashboard",
         },
         namespace: {
@@ -86,9 +94,40 @@ export function createUpdateDashboardToolFactory(registry: GrafanaClientRegistry
           additionalProperties: true,
           description: "Grafana Dashboard API V2 layout object for update_layout_v2. Replaces only spec.layout.",
         },
+        elements: {
+          type: "object",
+          additionalProperties: {
+            type: "object",
+            additionalProperties: true,
+          },
+          description:
+            "Grafana Dashboard API V2 spec.elements entries to create or replace for upsert_elements. Keys are element names; each value is the opaque element definition object.",
+        },
+        variables: {
+          type: "array",
+          minItems: 1,
+          items: {
+            type: "object",
+            additionalProperties: true,
+            required: ["kind", "spec"],
+            properties: {
+              kind: { type: "string", pattern: "^\\S(?:.*\\S)?$" },
+              spec: {
+                type: "object",
+                additionalProperties: true,
+                required: ["name"],
+                properties: {
+                  name: { type: "string", pattern: "^\\S(?:.*\\S)?$" },
+                },
+              },
+            },
+          },
+          description:
+            "Non-empty Grafana Dashboard API V2 spec.variables array. Each opaque variable object must have a string kind and object spec with a non-empty unique name.",
+        },
         audit: {
           type: "boolean",
-          description: "Include compact V2 layout audit in the response. Default: true.",
+          description: "Include compact V2 operation audit in the response. Default: true.",
         },
         panel: {
           type: "object",
@@ -136,6 +175,14 @@ export function createUpdateDashboardToolFactory(registry: GrafanaClientRegistry
         return handleUpdateLayoutV2(client, params);
       }
 
+      if (operation === "upsert_elements") {
+        return handleUpsertElementsV2(client, params);
+      }
+
+      if (operation === "update_variables_v2") {
+        return handleUpdateVariablesV2(client, params);
+      }
+
       const uid = readStringParam(params, "uid", { required: true, label: "Dashboard UID" });
 
       // Fetch existing dashboard — preserves id and version for update
@@ -173,11 +220,19 @@ export function createUpdateDashboardToolFactory(registry: GrafanaClientRegistry
           return jsonResult({
             error: "update_layout_v2 should be handled before classic dashboard fetch.",
           });
+        case "upsert_elements":
+          return jsonResult({
+            error: "upsert_elements should be handled before classic dashboard fetch.",
+          });
+        case "update_variables_v2":
+          return jsonResult({
+            error: "update_variables_v2 should be handled before classic dashboard fetch.",
+          });
         case "delete":
           return handleDelete(client, uid, dashboard);
         default:
           return jsonResult({
-            error: `Unknown operation '${operation}'. Use: add_panel, remove_panel, update_panel, update_metadata, update_layout_v2, delete`,
+          error: `Unknown operation '${operation}'. Use: add_panel, remove_panel, update_panel, update_metadata, update_layout_v2, upsert_elements, update_variables_v2, delete`,
           });
       }
     },
@@ -490,8 +545,144 @@ async function handleUpdateLayoutV2(
       resource: readback,
     });
   } catch (err) {
+    if (err instanceof DashboardV2ReadbackError) {
+      return jsonResult({ error: err.message });
+    }
     const reason = err instanceof Error ? err.message : String(err);
     return jsonResult({ error: `Failed to update V2 dashboard layout: ${reason}` });
+  }
+}
+
+async function handleUpsertElementsV2(
+  client: GrafanaClient,
+  params: Record<string, unknown>,
+) {
+  let namespace: string;
+  let name: string;
+  let rawElements: unknown;
+  let includeAudit: boolean;
+
+  try {
+    namespace = readStringParam(params, "namespace", { required: true, label: "Namespace" });
+    name = readStringParam(params, "name", { required: true, label: "Name" });
+    rawElements = params.elements;
+    includeAudit = readBooleanParam(params, "audit", true);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return jsonResult({ error: `Invalid upsert_elements parameters: ${reason}` });
+  }
+
+  let requestedElements: Record<string, Record<string, unknown>>;
+  try {
+    requestedElements = normalizeDashboardV2ElementUpserts(rawElements);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return jsonResult({ error: `Invalid upsert_elements parameters: ${reason}` });
+  }
+
+  let current: Awaited<ReturnType<GrafanaClient["getDashboardV2"]>>;
+  try {
+    current = await client.getDashboardV2(namespace, name);
+    assertFullDashboardV2Resource(current, namespace, name);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return jsonResult({ error: `Failed to get V2 dashboard: ${reason}` });
+  }
+
+  let currentElements: Record<string, unknown>;
+  try {
+    currentElements = readDashboardV2ElementMapForUpsert(current, namespace, name);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return jsonResult({ error: `Invalid V2 dashboard elements: ${reason}` });
+  }
+
+  const nextElements = mergeDashboardV2Elements(currentElements, requestedElements);
+
+  let validation;
+  try {
+    validation = validateDashboardV2Layout(current.spec.layout, nextElements);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return jsonResult({ error: `Invalid V2 dashboard layout for upsert_elements: ${reason}` });
+  }
+
+  const next = deepClone(current);
+  next.spec.elements = nextElements;
+
+  try {
+    const readback = await client.replaceDashboardV2(namespace, name, next);
+    return jsonResult({
+      status: "updated",
+      operation: "upsert_elements",
+      namespace,
+      name,
+      beforeResourceVersion: current.metadata.resourceVersion,
+      afterResourceVersion: readback.metadata.resourceVersion,
+      elementChanges: summarizeDashboardV2ElementChanges(currentElements, nextElements, requestedElements),
+      ...(includeAudit ? { audit: validation.audit } : {}),
+      resource: readback,
+    });
+  } catch (err) {
+    if (err instanceof DashboardV2ReadbackError) {
+      return jsonResult({ error: err.message });
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    return jsonResult({ error: `Failed to update V2 dashboard elements: ${reason}` });
+  }
+}
+
+async function handleUpdateVariablesV2(
+  client: GrafanaClient,
+  params: Record<string, unknown>,
+) {
+  let namespace: string;
+  let name: string;
+  let requestedVariables: Array<Record<string, unknown>>;
+  let includeAudit: boolean;
+
+  try {
+    namespace = readStringParam(params, "namespace", { required: true, label: "Namespace" });
+    name = readStringParam(params, "name", { required: true, label: "Name" });
+    requestedVariables = normalizeDashboardV2Variables(params.variables);
+    includeAudit = readBooleanParam(params, "audit", true);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return jsonResult({ error: `Invalid update_variables_v2 parameters: ${reason}` });
+  }
+
+  let current: Awaited<ReturnType<GrafanaClient["getDashboardV2"]>>;
+  try {
+    current = await client.getDashboardV2(namespace, name);
+    assertFullDashboardV2Resource(current, namespace, name);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return jsonResult({ error: `Failed to get V2 dashboard: ${reason}` });
+  }
+
+  // Clone the complete resource and replace exactly one spec field. This
+  // preserves opaque top-level/spec fields, including layout and elements.
+  const next = deepClone(current);
+  next.spec.variables = requestedVariables;
+
+  try {
+    const readback = await client.replaceDashboardV2(namespace, name, next);
+    return jsonResult({
+      status: "updated",
+      operation: "update_variables_v2",
+      namespace,
+      name,
+      beforeResourceVersion: current.metadata.resourceVersion,
+      afterResourceVersion: readback.metadata.resourceVersion,
+      ...(includeAudit ? { audit: summarizeDashboardV2Variables(requestedVariables) } : {}),
+      resource: readback,
+    });
+  } catch (err) {
+    if (err instanceof DashboardV2ReadbackError) {
+      return jsonResult({ error: err.message });
+    }
+    const reason = err instanceof Error ? err.message : String(err);
+    return jsonResult({ error: `Failed to update V2 dashboard variables: ${reason}` });
   }
 }
 
@@ -515,6 +706,220 @@ function readBooleanParam(
 function deepClone<T>(value: T): T {
   if (typeof structuredClone === "function") return structuredClone(value);
   return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function normalizeDashboardV2Variables(
+  rawVariables: unknown,
+): Array<Record<string, unknown>> {
+  if (!Array.isArray(rawVariables) || rawVariables.length === 0) {
+    throw new Error("update_variables_v2 requires a non-empty 'variables' array.");
+  }
+
+  const names = new Set<string>();
+  return rawVariables.map((rawVariable, index) => {
+    if (!isRecord(rawVariable)) {
+      throw new Error(`variables[${index}] must be an object.`);
+    }
+
+    if (typeof rawVariable.kind !== "string" || rawVariable.kind.trim() === "") {
+      throw new Error(`variables[${index}].kind must be a non-empty string.`);
+    }
+
+    if (!isRecord(rawVariable.spec)) {
+      throw new Error(`variables[${index}].spec must be an object.`);
+    }
+
+    const variableName = rawVariable.spec.name;
+    if (
+      typeof variableName !== "string" ||
+      variableName.trim() === "" ||
+      variableName !== variableName.trim()
+    ) {
+      throw new Error(
+        `variables[${index}].spec.name must be a non-empty canonical string without leading/trailing whitespace.`,
+      );
+    }
+    const canonicalName = variableName.trim();
+    if (names.has(canonicalName)) {
+      throw new Error(`variables contains duplicate canonical spec.name ${JSON.stringify(canonicalName)}.`);
+    }
+    names.add(canonicalName);
+
+    return deepClone(rawVariable);
+  });
+}
+
+function summarizeDashboardV2Variables(
+  variables: Array<Record<string, unknown>>,
+): { names: string[]; kinds: string[]; count: number } {
+  return {
+    names: variables.map((variable) => (variable.spec as Record<string, unknown>).name as string),
+    kinds: variables.map((variable) => variable.kind as string),
+    count: variables.length,
+  };
+}
+
+function normalizeDashboardV2ElementUpserts(
+  rawElements: unknown,
+): Record<string, Record<string, unknown>> {
+  if (!isRecord(rawElements)) {
+    throw new Error("upsert_elements requires a non-empty 'elements' object keyed by element name.");
+  }
+
+  const entries = Object.entries(rawElements);
+  if (entries.length === 0) {
+    throw new Error("upsert_elements requires at least one element entry.");
+  }
+
+  const normalized: Record<string, Record<string, unknown>> = {};
+  const normalizedNames = new Map<string, string>();
+
+  for (const [rawName] of entries) {
+    const name = rawName.trim();
+    const firstRawName = normalizedNames.get(name);
+    if (firstRawName !== undefined) {
+      throw new Error(
+        `elements contains duplicate normalized key ${JSON.stringify(name)} ` +
+        `(from keys ${JSON.stringify(firstRawName)} and ${JSON.stringify(rawName)}).`,
+      );
+    }
+    normalizedNames.set(name, rawName);
+  }
+
+  for (const [rawName, value] of entries) {
+    const name = rawName.trim();
+    if (!name) {
+      throw new Error("elements contains an empty element name; use non-empty object keys.");
+    }
+    if (rawName !== name) {
+      throw new Error(
+        `elements key ${JSON.stringify(rawName)} is not canonical; leading or trailing whitespace is not allowed.`,
+      );
+    }
+    if (!isRecord(value)) {
+      throw new Error(`elements.${name} must be an object element definition.`);
+    }
+
+    if ("name" in value) {
+      const nestedName = value.name;
+      if (
+        typeof nestedName !== "string" ||
+        nestedName === "" ||
+        nestedName !== nestedName.trim() ||
+        nestedName !== name
+      ) {
+        throw new Error(
+          `elements.${name}.name must match the object key "${name}"; it must be a non-empty canonical string without leading/trailing whitespace.`,
+        );
+      }
+    }
+
+    if ("kind" in value && typeof value.kind !== "string") {
+      throw new Error(`elements.${name}.kind must be a string when provided.`);
+    }
+
+    if ("spec" in value && !isRecord(value.spec)) {
+      throw new Error(`elements.${name}.spec must be an object when provided.`);
+    }
+
+    normalized[name] = deepClone(value);
+  }
+
+  return normalized;
+}
+
+function readDashboardV2ElementMapForUpsert(
+  resource: { spec: Record<string, unknown> },
+  namespace: string,
+  name: string,
+): Record<string, unknown> {
+  const currentElements = resource.spec.elements;
+  if (currentElements === undefined) return {};
+  if (!isRecord(currentElements)) {
+    throw new Error(
+      `Grafana V2 dashboard ${namespace}/${name} has unsupported spec.elements shape for upsert_elements; expected an object map or undefined.`,
+    );
+  }
+
+  const normalizedNames = new Map<string, string>();
+  for (const [rawKey] of Object.entries(currentElements)) {
+    const normalizedKey = rawKey.trim();
+    const firstRawKey = normalizedNames.get(normalizedKey);
+    if (firstRawKey !== undefined) {
+      throw new Error(
+        `Grafana V2 dashboard ${namespace}/${name} spec.elements contains duplicate normalized key ` +
+        `${JSON.stringify(normalizedKey)} (from keys ${JSON.stringify(firstRawKey)} and ${JSON.stringify(rawKey)}).`,
+      );
+    }
+    normalizedNames.set(normalizedKey, rawKey);
+    if (rawKey === "" || rawKey !== normalizedKey) {
+      throw new Error(
+        `Grafana V2 dashboard ${namespace}/${name} spec.elements key ${JSON.stringify(rawKey)} is not canonical.`,
+      );
+    }
+
+    const value = currentElements[rawKey];
+    if (!isRecord(value)) {
+      throw new Error(`Grafana V2 dashboard ${namespace}/${name} spec.elements.${rawKey} must be an object element definition.`);
+    }
+    if ("name" in value) {
+      const nestedName = value.name;
+      if (
+        typeof nestedName !== "string" ||
+        nestedName === "" ||
+        nestedName !== nestedName.trim() ||
+        nestedName !== rawKey
+      ) {
+        throw new Error(
+          `Grafana V2 dashboard ${namespace}/${name} spec.elements.${rawKey}.name must match the object key "${rawKey}"; it must be a non-empty canonical string without leading/trailing whitespace.`,
+        );
+      }
+    }
+  }
+  return currentElements;
+}
+
+function mergeDashboardV2Elements(
+  currentElements: Record<string, unknown>,
+  requestedElements: Record<string, Record<string, unknown>>,
+): Record<string, unknown> {
+  const nextElements = deepClone(currentElements);
+  for (const [name, element] of Object.entries(requestedElements)) {
+    nextElements[name] = deepClone(element);
+  }
+  return nextElements;
+}
+
+function summarizeDashboardV2ElementChanges(
+  beforeElements: Record<string, unknown>,
+  afterElements: Record<string, unknown>,
+  requestedElements: Record<string, Record<string, unknown>>,
+) {
+  const added: string[] = [];
+  const replaced: string[] = [];
+  const unchanged: string[] = [];
+
+  for (const [name, requested] of Object.entries(requestedElements)) {
+    if (!Object.hasOwn(beforeElements, name)) {
+      added.push(name);
+      continue;
+    }
+
+    if (isDeepStrictEqual(beforeElements[name], requested)) {
+      unchanged.push(name);
+      continue;
+    }
+
+    replaced.push(name);
+  }
+
+  return {
+    requested: Object.keys(requestedElements),
+    added,
+    replaced,
+    unchanged,
+    totalAfter: Object.keys(afterElements).length,
+  };
 }
 
 function assertFullDashboardV2Resource(

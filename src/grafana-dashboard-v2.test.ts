@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { GrafanaClient } from "./grafana-client.js";
+import { DashboardV2ReadbackError, GrafanaClient } from "./grafana-client.js";
 import type { DashboardV2Resource } from "./grafana-dashboard-v2-types.js";
 
 function makeDashboardV2Resource(overrides?: Partial<DashboardV2Resource>): DashboardV2Resource {
@@ -189,5 +189,81 @@ describe("Grafana Dashboard API V2 read contract", () => {
     ).rejects.toThrow("Resource already exists");
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("marks a successful PUT with failed GET readback as outcome unknown", async () => {
+    fetchMock
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        text: () => Promise.resolve("temporarily unavailable"),
+      });
+
+    const client = new GrafanaClient({ url: "http://localhost:3000", apiKey: "test-key" });
+
+    const error = await client
+      .replaceDashboardV2("default", "operations/dashboard", makeDashboardV2Resource())
+      .catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(DashboardV2ReadbackError);
+    expect(error).toMatchObject({
+      putSucceeded: true,
+      namespace: "default",
+      dashboardName: "operations/dashboard",
+    });
+    expect((error as Error).message).toContain("outcome is unknown");
+    expect((error as Error).message).toContain("read-only verification");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+describe("classic write TabsLayout protection", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const client = () => new GrafanaClient({ url: "http://localhost:3000", apiKey: "fixture" });
+  test("rejects TabsLayout supplied directly without any network request", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    await expect(client().createDashboard({ dashboard: { layout: { kind: "TabsLayout" } } })).rejects.toThrow("TabsLayout");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  test("refuses overwrite of an existing TabsLayout even when classic JSON is flattened", async () => {
+    const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => makeDashboardV2Resource() });
+    vi.stubGlobal("fetch", fetch);
+    await expect(client().createDashboard({ dashboard: { uid: "operations", panels: [] }, overwrite: true })).rejects.toThrow("TabsLayout");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toContain("/apis/dashboard.grafana.app/v2beta1/namespaces/default/dashboards/operations");
+    expect(fetch.mock.calls[0][1].method).toBe("GET");
+  });
+  test("fails closed on authorization, unavailable V2 and missing layout", async () => {
+    for (const reply of [
+      { ok: false, status: 403 },
+      { ok: false, status: 503 },
+      { ok: true, json: async () => ({ spec: {} }) },
+    ]) {
+      const fetch = vi.fn().mockResolvedValue(reply);
+      vi.stubGlobal("fetch", fetch);
+      await expect(client().createDashboard({ dashboard: { uid: "existing" } })).rejects.toThrow("classic write refused");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+  test("a V2 404 does not permit flattening an existing classic UID", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce({ ok: false, status: 404 }).mockResolvedValueOnce({ ok: true, status: 200 });
+    vi.stubGlobal("fetch", fetch);
+    await expect(client().createDashboard({ dashboard: { uid: "existing" } })).rejects.toThrow("classic write refused");
+    expect(fetch.mock.calls.every((call) => call[1].method === "GET")).toBe(true);
+  });
+  test("preserves classic grid updates after authoritative safe-layout read", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => ({ spec: { layout: { kind: "GridLayout" } } }) }).mockResolvedValueOnce({ ok: true, json: async () => ({ uid: "existing" }) });
+    vi.stubGlobal("fetch", fetch);
+    await expect(client().createDashboard({ dashboard: { uid: "existing", panels: [] } })).resolves.toEqual({ uid: "existing" });
+    expect(fetch.mock.calls[1][1].method).toBe("POST");
+  });
+  test("permits creation with stable UID only after both APIs confirm absence", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce({ ok: false, status: 404 }).mockResolvedValueOnce({ ok: false, status: 404 }).mockResolvedValueOnce({ ok: true, json: async () => ({ uid: "new" }) });
+    vi.stubGlobal("fetch", fetch);
+    await expect(client().createDashboard({ dashboard: { uid: "new" } })).resolves.toEqual({ uid: "new" });
+    expect(fetch.mock.calls[2][1].method).toBe("POST");
   });
 });
