@@ -178,7 +178,7 @@ const plugin = {
 
     // ══════════════════════════════════════════════════════════════════
     // LIFECYCLE HOOKS — gen_ai-compliant session-scoped traces
-    // Only registered when metrics/telemetry is enabled (default: true).
+    // Only registered when metrics/telemetry is explicitly enabled (default: false).
     // Follows memory-lancedb pattern: conditional hook registration.
     // When metrics disabled, skip registration entirely — avoids OpenClaw
     // invoking handlers and passing event data (LLM inputs, session state)

@@ -14,6 +14,20 @@ const dashboardUrlMock = vi.hoisted(() => vi.fn((uid: string) => `http://localho
 const queryPrometheusMock = vi.hoisted(() => vi.fn());
 
 vi.mock("../grafana-client.js", () => ({
+  DashboardV2ReadbackError: class DashboardV2ReadbackError extends Error {
+    readonly putSucceeded = true;
+    readonly namespace: string;
+    readonly dashboardName: string;
+
+    constructor(namespace: string, dashboardName: string, cause: unknown) {
+      super(
+        `V2 dashboard PUT succeeded but mandatory GET readback failed for ${namespace}/${dashboardName}; ` +
+        `update outcome is unknown and requires read-only verification: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+      this.namespace = namespace;
+      this.dashboardName = dashboardName;
+    }
+  },
   GrafanaClient: class {
     getDashboard = getDashboardMock;
     getDashboardV2 = getDashboardV2Mock;
@@ -31,7 +45,7 @@ vi.mock("../grafana-client.js", () => ({
 import { createUpdateDashboardToolFactory, validateTargetQueries } from "./update-dashboard.js";
 import type { ValidatedGrafanaLensConfig } from "../config.js";
 import { GrafanaClientRegistry } from "../grafana-client-registry.js";
-import { GrafanaClient } from "../grafana-client.js";
+import { DashboardV2ReadbackError, GrafanaClient } from "../grafana-client.js";
 
 function makeConfig(): ValidatedGrafanaLensConfig {
   return {
@@ -129,7 +143,7 @@ function makeDashboardV2Resource(overrides?: {
               kind: "TabsLayoutTab",
               spec: {
                 title: "01 Overview",
-                layout: { kind: "ElementReference", spec: { name: "overview" } },
+                layout: { kind: "ElementReference", name: "overview" },
               },
             },
           ],
@@ -157,7 +171,7 @@ describe("grafana_update_dashboard tool", () => {
     queryPrometheusMock.mockReset();
   });
 
-  test("publishes update_layout_v2 params with operation as the only required field", () => {
+  test("publishes V2 params with operation as the only required field", () => {
     const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
     const parameters = tool!.parameters as {
       required: string[];
@@ -165,14 +179,64 @@ describe("grafana_update_dashboard tool", () => {
         operation: { enum: string[] };
         audit: { type: string };
         layout: { type: string; additionalProperties?: boolean };
+        elements: { type: string; additionalProperties?: unknown };
+        variables: { type: string; minItems?: number; items?: unknown };
       };
     };
 
     expect(parameters.required).toEqual(["operation"]);
     expect(parameters.properties.operation.enum).toContain("update_layout_v2");
+    expect(parameters.properties.operation.enum).toContain("upsert_elements");
     expect(parameters.properties.audit.type).toBe("boolean");
     expect(parameters.properties.layout.type).toBe("object");
     expect(parameters.properties.layout.additionalProperties).toBe(true);
+    expect(parameters.properties.elements).toMatchObject({
+      type: "object",
+      additionalProperties: {
+        type: "object",
+        additionalProperties: true,
+      },
+    });
+    expect(parameters.properties.variables).toMatchObject({
+      type: "array",
+      minItems: 1,
+      items: {
+        type: "object",
+        additionalProperties: true,
+        required: ["kind", "spec"],
+        properties: {
+          kind: { type: "string" },
+          spec: {
+            type: "object",
+            additionalProperties: true,
+            required: ["name"],
+            properties: { name: { type: "string" } },
+          },
+        },
+      },
+    });
+  });
+
+  test("Ajv schema enforces variable kind, spec, and spec.name shape", () => {
+    const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+    const parameters = tool!.parameters as {
+      properties: { variables: Record<string, unknown> };
+    };
+    const ajv = new Ajv();
+    const validate = ajv.compile({
+      type: "object",
+      properties: { variables: parameters.properties.variables },
+      required: ["variables"],
+      additionalProperties: false,
+    });
+
+    expect(validate({ variables: [{ kind: "QueryVariable", spec: { name: "cluster" } }] })).toBe(true);
+    expect(validate({ variables: [{ spec: { name: "cluster" } }] })).toBe(false);
+    expect(validate({ variables: [{ kind: "QueryVariable" }] })).toBe(false);
+    expect(validate({ variables: [{ kind: "QueryVariable", spec: {} }] })).toBe(false);
+    expect(validate({ variables: [{ kind: " ", spec: { name: "cluster" } }] })).toBe(false);
+    expect(validate({ variables: [{ kind: "QueryVariable", spec: { name: " cluster" } }] })).toBe(false);
+    expect(validate({ variables: [{ kind: "QueryVariable", spec: { name: "cluster " } }] })).toBe(false);
   });
 
   test("declares layout schema as opaque so arbitrary V2 layout JSON is accepted", () => {
@@ -214,7 +278,7 @@ describe("grafana_update_dashboard tool", () => {
                       kind: "TabsLayoutTab",
                       spec: {
                         title: "01 Overview",
-                        layout: { kind: "ElementReference", spec: { name: "overview" } },
+                        layout: { kind: "ElementReference", name: "overview" },
                       },
                     },
                   ],
@@ -505,14 +569,14 @@ describe("grafana_update_dashboard tool", () => {
                             kind: "TabsLayoutTab",
                             spec: {
                               title: "01 Обзор",
-                              layout: { kind: "ElementReference", spec: { name: "overview" } },
+                              layout: { kind: "ElementReference", name: "overview" },
                             },
                           },
                           {
                             kind: "TabsLayoutTab",
                             spec: {
                               title: "02 API",
-                              layout: { kind: "ElementReference", spec: { name: "api" } },
+                              layout: { kind: "ElementReference", name: "api" },
                             },
                           },
                         ],
@@ -548,14 +612,14 @@ describe("grafana_update_dashboard tool", () => {
                         kind: "TabsLayoutTab",
                         spec: {
                           title: "01 Обзор",
-                          layout: { kind: "ElementReference", spec: { name: "overview" } },
+                          layout: { kind: "ElementReference", name: "overview" },
                         },
                       },
                       {
                         kind: "TabsLayoutTab",
                         spec: {
                           title: "02 API",
-                          layout: { kind: "ElementReference", spec: { name: "api" } },
+                          layout: { kind: "ElementReference", name: "api" },
                         },
                       },
                     ],
@@ -636,7 +700,7 @@ describe("grafana_update_dashboard tool", () => {
                 kind: "TabsLayoutTab",
                 spec: {
                   title: "01 Overview",
-                  layout: { kind: "ElementReference", spec: { name: "overview" } },
+                  layout: { kind: "ElementReference", name: "overview" },
                 },
               },
             ],
@@ -794,7 +858,7 @@ describe("grafana_update_dashboard tool", () => {
                 kind: "TabsLayoutTab",
                 spec: {
                   title: "01 Missing",
-                  layout: { kind: "ElementReference", spec: { name: "does-not-exist" } },
+                  layout: { kind: "ElementReference", name: "does-not-exist" },
                 },
               },
             ],
@@ -827,7 +891,7 @@ describe("grafana_update_dashboard tool", () => {
                 kind: "TabsLayoutTab",
                 spec: {
                   title: "01 Overview",
-                  layout: { kind: "ElementReference", spec: { name: "overview" } },
+                  layout: { kind: "ElementReference", name: "overview" },
                 },
               },
             ],
@@ -840,6 +904,516 @@ describe("grafana_update_dashboard tool", () => {
       expect(parsed.error).toContain("Resource already exists");
       expect(getDashboardMock).not.toHaveBeenCalled();
       expect(createDashboardMock).not.toHaveBeenCalled();
+    });
+
+    test("reports unknown outcome when the PUT succeeded but readback failed", async () => {
+      getDashboardV2Mock.mockResolvedValueOnce(makeDashboardV2Resource());
+      replaceDashboardV2Mock.mockRejectedValueOnce(
+        new DashboardV2ReadbackError(
+          "team/platform",
+          "operations/dashboard",
+          new Error("Not found: get V2 dashboard team/platform/operations/dashboard"),
+        ),
+      );
+
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const result = await tool!.execute("call-v2-layout-readback-unknown", {
+        operation: "update_layout_v2",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        layout: { kind: "AutoGridLayout", spec: { columns: 12 } },
+      });
+
+      const parsed = parse(result);
+      expect(parsed.error).toContain("PUT succeeded");
+      expect(parsed.error).toContain("outcome is unknown");
+      expect(parsed.error).toContain("read-only verification");
+      expect(parsed.error).not.toContain("Failed to update V2 dashboard layout");
+    });
+  });
+
+  // ── upsert_elements ───────────────────────────────────────────
+
+  describe("upsert_elements", () => {
+    test("uses only V2 client methods, preserves opaque fields, and merges spec.elements by key", async () => {
+      const current = makeDashboardV2Resource({
+        spec: {
+          title: "Operations",
+          elements: {
+            overview: { kind: "Panel", spec: { title: "Overview" } },
+            api: { kind: "Panel", spec: { title: "API" } },
+          },
+          layout: {
+            kind: "TabsLayout",
+            spec: {
+              tabs: [
+                {
+                  kind: "TabsLayoutTab",
+                  spec: {
+                    title: "01 Overview",
+                    layout: { kind: "ElementReference", name: "overview" },
+                  },
+                },
+                {
+                  kind: "TabsLayoutTab",
+                  spec: {
+                    title: "02 API",
+                    layout: { kind: "ElementReference", name: "api" },
+                  },
+                },
+              ],
+            },
+          },
+          opaqueSpec: { keep: true },
+        },
+        status: { phase: "Ready", syncedAt: "2026-08-06T07:00:00Z" },
+        extras: { opaqueTopLevel: { keep: true } },
+      });
+      const readback = makeDashboardV2Resource({
+        metadata: { resourceVersion: "rv-after-10" },
+        spec: {
+          title: "Operations",
+          elements: {
+            overview: { kind: "Panel", spec: { title: "Overview" } },
+            api: { kind: "Panel", spec: { title: "API Updated", description: "fresh" } },
+            logs: { kind: "Panel", name: "logs", spec: { title: "Logs" } },
+          },
+          layout: current.spec.layout as Record<string, unknown>,
+          opaqueSpec: { keep: true },
+          serverOnlyField: { checksum: "elements-123" },
+        },
+        status: { phase: "Ready", syncedAt: "2026-08-06T07:01:00Z" },
+        extras: { opaqueTopLevel: { keep: true }, observedGeneration: 12 },
+      });
+
+      getDashboardV2Mock.mockResolvedValueOnce(current);
+      replaceDashboardV2Mock.mockResolvedValueOnce(readback);
+
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const result = await tool!.execute("call-v2-elements-1", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        elements: {
+          api: { kind: "Panel", spec: { title: "API Updated", description: "fresh" } },
+          logs: { kind: "Panel", name: "logs", spec: { title: "Logs" } },
+        },
+      });
+
+      const parsed = parse(result);
+      expect(parsed.status).toBe("updated");
+      expect(parsed.operation).toBe("upsert_elements");
+      expect(parsed.namespace).toBe("team/platform");
+      expect(parsed.name).toBe("operations/dashboard");
+      expect(parsed.beforeResourceVersion).toBe("rv-before-7");
+      expect(parsed.afterResourceVersion).toBe("rv-after-10");
+      expect(parsed.elementChanges).toEqual({
+        requested: ["api", "logs"],
+        added: ["logs"],
+        replaced: ["api"],
+        unchanged: [],
+        totalAfter: 3,
+      });
+      expect(parsed.audit).toEqual({
+        layoutKind: "TabsLayout",
+        tabTitles: ["01 Overview", "02 API"],
+        tabSlugs: ["01-overview", "02-api"],
+        elementReferenceCount: 2,
+        missingElementReferences: [],
+        warnings: [],
+      });
+      expect(parsed.resource).toEqual(readback);
+
+      expect(getDashboardV2Mock).toHaveBeenCalledWith("team/platform", "operations/dashboard");
+      expect(replaceDashboardV2Mock).toHaveBeenCalledTimes(1);
+      const [namespaceArg, nameArg, payload] = replaceDashboardV2Mock.mock.calls[0];
+      expect(namespaceArg).toBe("team/platform");
+      expect(nameArg).toBe("operations/dashboard");
+      expect(payload).toEqual({
+        ...current,
+        spec: {
+          ...current.spec,
+          elements: {
+            overview: { kind: "Panel", spec: { title: "Overview" } },
+            api: { kind: "Panel", spec: { title: "API Updated", description: "fresh" } },
+            logs: { kind: "Panel", name: "logs", spec: { title: "Logs" } },
+          },
+        },
+      });
+      expect(payload).not.toBe(current);
+      expect(payload.spec).not.toBe(current.spec);
+      expect(payload.spec.elements).not.toBe(current.spec.elements);
+      expect(payload.opaqueTopLevel).toEqual({ keep: true });
+      expect(payload.spec.opaqueSpec).toEqual({ keep: true });
+      expect(payload.status).toEqual({ phase: "Ready", syncedAt: "2026-08-06T07:00:00Z" });
+      expect(current.spec.elements).toEqual({
+        overview: { kind: "Panel", spec: { title: "Overview" } },
+        api: { kind: "Panel", spec: { title: "API" } },
+      });
+
+      expect(getDashboardMock).not.toHaveBeenCalled();
+      expect(createDashboardMock).not.toHaveBeenCalled();
+      expect(dashboardUrlMock).not.toHaveBeenCalled();
+    });
+
+    test("supports audit=false while still using V2 upsert flow", async () => {
+      getDashboardV2Mock.mockResolvedValueOnce(makeDashboardV2Resource());
+      replaceDashboardV2Mock.mockResolvedValueOnce(makeDashboardV2Resource({
+        metadata: { resourceVersion: "rv-after-11" },
+      }));
+
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const result = await tool!.execute("call-v2-elements-2", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        audit: false,
+        elements: {
+          overview: { kind: "Panel", spec: { title: "Overview" } },
+        },
+      });
+
+      const parsed = parse(result);
+      expect(parsed.status).toBe("updated");
+      expect(parsed.audit).toBeUndefined();
+      expect(getDashboardMock).not.toHaveBeenCalled();
+      expect(createDashboardMock).not.toHaveBeenCalled();
+    });
+
+    test("returns parameter errors for missing or invalid elements", async () => {
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+
+      const missingElements = parse(await tool!.execute("call-v2-elements-3", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+      }));
+      expect(missingElements.error).toContain("Invalid upsert_elements parameters");
+      expect(missingElements.error).toContain("elements");
+
+      const emptyElements = parse(await tool!.execute("call-v2-elements-4", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        elements: {},
+      }));
+      expect(emptyElements.error).toContain("at least one element entry");
+
+      const badElementValue = parse(await tool!.execute("call-v2-elements-5", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        elements: { api: "not-an-object" },
+      }));
+      expect(badElementValue.error).toContain("elements.api must be an object");
+
+      const mismatchedName = parse(await tool!.execute("call-v2-elements-6", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        elements: { api: { kind: "Panel", name: "other", spec: { title: "API" } } },
+      }));
+      expect(mismatchedName.error).toContain('elements.api.name must match the object key "api"');
+
+      const whitespaceKey = parse(await tool!.execute("call-v2-elements-6b", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        elements: { " api": { kind: "Panel", spec: { title: "API" } } },
+      }));
+      expect(whitespaceKey.error).toContain("not canonical");
+
+      const whitespaceNestedName = parse(await tool!.execute("call-v2-elements-6c", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        elements: { api: { kind: "Panel", name: " api", spec: { title: "API" } } },
+      }));
+      expect(whitespaceNestedName.error).toContain("non-empty canonical string");
+
+      const duplicateNormalizedKey = parse(await tool!.execute("call-v2-elements-6d", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        elements: {
+          api: { kind: "Panel", spec: { title: "API" } },
+          " api": { kind: "Panel", spec: { title: "API with whitespace" } },
+        },
+      }));
+      expect(duplicateNormalizedKey.error).toContain("duplicate normalized key");
+
+      expect(getDashboardV2Mock).not.toHaveBeenCalled();
+      expect(replaceDashboardV2Mock).not.toHaveBeenCalled();
+    });
+
+    test("rejects upsert when the current V2 layout violates ASCII tab safeguards", async () => {
+      getDashboardV2Mock.mockResolvedValueOnce(makeDashboardV2Resource({
+        spec: {
+          elements: {
+            overview: { kind: "Panel", spec: { title: "Overview" } },
+          },
+          layout: {
+            kind: "TabsLayout",
+            spec: {
+              tabs: [{ kind: "TabsLayoutTab", spec: { title: "Обзор" } }],
+            },
+          },
+        },
+      }));
+
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const result = await tool!.execute("call-v2-elements-7", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        elements: {
+          logs: { kind: "Panel", spec: { title: "Logs" } },
+        },
+      });
+
+      const parsed = parse(result);
+      expect(parsed.error).toContain("Invalid V2 dashboard layout for upsert_elements");
+      expect(parsed.error).toContain("01 Обзор");
+      expect(replaceDashboardV2Mock).not.toHaveBeenCalled();
+    });
+
+    test("rejects unsupported existing spec.elements shapes before replace", async () => {
+      getDashboardV2Mock.mockResolvedValueOnce(makeDashboardV2Resource({
+        spec: {
+          layout: {
+            kind: "TabsLayout",
+            spec: {
+              tabs: [
+                {
+                  kind: "TabsLayoutTab",
+                  spec: {
+                    title: "01 Overview",
+                    layout: { kind: "ElementReference", name: "overview" },
+                  },
+                },
+              ],
+            },
+          },
+          elements: [{ name: "overview", kind: "Panel", spec: { title: "Overview" } }],
+        },
+      }));
+
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const result = await tool!.execute("call-v2-elements-8", {
+        operation: "upsert_elements",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        elements: {
+          overview: { kind: "Panel", spec: { title: "Overview 2" } },
+        },
+      });
+
+      const parsed = parse(result);
+      expect(parsed.error).toContain("Invalid V2 dashboard elements");
+      expect(parsed.error).toContain("unsupported spec.elements shape");
+      expect(replaceDashboardV2Mock).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── update_variables_v2 ────────────────────────────────────────
+
+  describe("update_variables_v2", () => {
+    test("replaces only spec.variables, preserves opaque fields, and returns compact audit", async () => {
+      const current = makeDashboardV2Resource({
+        spec: {
+          title: "Operations",
+          variables: [
+            { kind: "QueryVariable", spec: { name: "old", query: "old-query" } },
+          ],
+          elements: { overview: { kind: "Panel", spec: { title: "Overview" } } },
+          layout: { kind: "TabsLayout", spec: { tabs: [] } },
+          opaqueSpec: { keep: true },
+        },
+        status: { phase: "Ready" },
+        extras: { opaqueTopLevel: { keep: true } },
+      });
+      const readback = makeDashboardV2Resource({
+        metadata: { resourceVersion: "rv-after-variables-1" },
+        spec: {
+          ...current.spec,
+          variables: [
+            { kind: "QueryVariable", spec: { name: "cluster", query: "label_values(cluster)" }, opaque: { keep: 1 } },
+            { kind: "IntervalVariable", spec: { name: "interval", values: ["5m", "15m"] } },
+          ],
+          serverOnlyField: { checksum: "variables-123" },
+        },
+        status: { phase: "Ready" },
+        extras: { opaqueTopLevel: { keep: true }, observedGeneration: 4 },
+      });
+      const variables = [
+        { kind: "QueryVariable", spec: { name: "cluster", query: "label_values(cluster)" }, opaque: { keep: 1 } },
+        { kind: "IntervalVariable", spec: { name: "interval", values: ["5m", "15m"] } },
+      ];
+      getDashboardV2Mock.mockResolvedValueOnce(current);
+      replaceDashboardV2Mock.mockResolvedValueOnce(readback);
+
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const result = await tool!.execute("call-v2-variables-1", {
+        operation: "update_variables_v2",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        variables,
+      });
+
+      const parsed = parse(result);
+      expect(parsed.status).toBe("updated");
+      expect(parsed.operation).toBe("update_variables_v2");
+      expect(parsed.beforeResourceVersion).toBe("rv-before-7");
+      expect(parsed.afterResourceVersion).toBe("rv-after-variables-1");
+      expect(parsed.audit).toEqual({
+        names: ["cluster", "interval"],
+        kinds: ["QueryVariable", "IntervalVariable"],
+        count: 2,
+      });
+      expect(parsed.resource).toEqual(readback);
+
+      const [namespaceArg, nameArg, payload] = replaceDashboardV2Mock.mock.calls[0];
+      expect(namespaceArg).toBe("team/platform");
+      expect(nameArg).toBe("operations/dashboard");
+      expect(payload).toEqual({ ...current, spec: { ...current.spec, variables } });
+      expect(payload.spec.layout).toEqual(current.spec.layout);
+      expect(payload.spec.elements).toEqual(current.spec.elements);
+      expect(payload.spec.opaqueSpec).toEqual({ keep: true });
+      expect(payload.opaqueTopLevel).toEqual({ keep: true });
+      expect(payload).not.toBe(current);
+      expect(payload.spec).not.toBe(current.spec);
+      expect(payload.spec.variables).not.toBe(variables);
+      expect(current.spec.variables).toEqual([
+        { kind: "QueryVariable", spec: { name: "old", query: "old-query" } },
+      ]);
+      expect(getDashboardMock).not.toHaveBeenCalled();
+      expect(createDashboardMock).not.toHaveBeenCalled();
+    });
+
+    test("supports audit=false and rejects malformed or duplicate variables before GET", async () => {
+      getDashboardV2Mock.mockResolvedValueOnce(makeDashboardV2Resource());
+      replaceDashboardV2Mock.mockResolvedValueOnce(makeDashboardV2Resource({
+        metadata: { resourceVersion: "rv-after-variables-2" },
+      }));
+
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const success = parse(await tool!.execute("call-v2-variables-2", {
+        operation: "update_variables_v2",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        audit: false,
+        variables: [{ kind: "QueryVariable", spec: { name: "cluster" } }],
+      }));
+      expect(success.audit).toBeUndefined();
+      expect(success.status).toBe("updated");
+
+      getDashboardV2Mock.mockReset();
+      replaceDashboardV2Mock.mockReset();
+      const invalidRequests: Array<{ variables: unknown; message: string }> = [
+        { variables: [], message: "non-empty" },
+        { variables: [{ kind: "QueryVariable" }], message: "spec must be an object" },
+        { variables: [{ spec: { name: "cluster" } }], message: "kind must be a non-empty string" },
+        { variables: [{ kind: " ", spec: { name: "cluster" } }], message: "kind must be a non-empty string" },
+        { variables: [{ kind: "QueryVariable", spec: { name: "" } }], message: "non-empty canonical string" },
+        { variables: [{ kind: "QueryVariable", spec: { name: " cluster" } }], message: "leading/trailing whitespace" },
+        { variables: [{ kind: "QueryVariable", spec: { name: "cluster " } }], message: "leading/trailing whitespace" },
+        {
+          variables: [
+            { kind: "QueryVariable", spec: { name: "cluster" } },
+            { kind: "IntervalVariable", spec: { name: "cluster" } },
+          ],
+          message: "duplicate canonical spec.name",
+        },
+        {
+          variables: [
+            { kind: "QueryVariable", spec: { name: "cluster" } },
+            { kind: "IntervalVariable", spec: { name: " cluster " } },
+          ],
+          message: "leading/trailing whitespace",
+        },
+      ];
+
+      for (const [index, request] of invalidRequests.entries()) {
+        const invalid = parse(await tool!.execute(`call-v2-variables-invalid-${index}`, {
+          operation: "update_variables_v2",
+          namespace: "team/platform",
+          name: "operations/dashboard",
+          variables: request.variables,
+        }));
+        expect(invalid.error).toContain("Invalid update_variables_v2 parameters");
+        expect(invalid.error).toContain(request.message);
+      }
+      expect(getDashboardV2Mock).not.toHaveBeenCalled();
+      expect(replaceDashboardV2Mock).not.toHaveBeenCalled();
+    });
+
+    test("reports V2 GET failures and incomplete resources without PUT", async () => {
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const request = {
+        operation: "update_variables_v2",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        variables: [{ kind: "QueryVariable", spec: { name: "cluster" } }],
+      };
+
+      getDashboardV2Mock.mockRejectedValueOnce(new Error("Grafana API error 404"));
+      const getFailure = parse(await tool!.execute("call-v2-variables-get-failure", request));
+      expect(getFailure.error).toContain("Failed to get V2 dashboard");
+      expect(getFailure.error).toContain("Grafana API error 404");
+      expect(replaceDashboardV2Mock).not.toHaveBeenCalled();
+
+      getDashboardV2Mock.mockResolvedValueOnce({
+        ...makeDashboardV2Resource(),
+        status: undefined,
+      });
+      const incomplete = parse(await tool!.execute("call-v2-variables-incomplete", request));
+      expect(incomplete.error).toContain("Failed to get V2 dashboard");
+      expect(incomplete.error).toContain("missing status");
+      expect(replaceDashboardV2Mock).not.toHaveBeenCalled();
+    });
+
+    test("reports PUT conflicts and errors as update failures", async () => {
+      getDashboardV2Mock.mockResolvedValueOnce(makeDashboardV2Resource());
+      replaceDashboardV2Mock.mockRejectedValueOnce(new Error("409 resourceVersion conflict"));
+
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const result = await tool!.execute("call-v2-variables-put-conflict", {
+        operation: "update_variables_v2",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        variables: [{ kind: "QueryVariable", spec: { name: "cluster" } }],
+      });
+
+      const parsed = parse(result);
+      expect(parsed.error).toContain("Failed to update V2 dashboard variables");
+      expect(parsed.error).toContain("409 resourceVersion conflict");
+      expect(getDashboardV2Mock).toHaveBeenCalledTimes(1);
+      expect(replaceDashboardV2Mock).toHaveBeenCalledTimes(1);
+    });
+
+    test("reports unknown outcome when PUT succeeded but V2 readback failed", async () => {
+      getDashboardV2Mock.mockResolvedValueOnce(makeDashboardV2Resource());
+      replaceDashboardV2Mock.mockRejectedValueOnce(
+        new DashboardV2ReadbackError(
+          "team/platform",
+          "operations/dashboard",
+          new Error("Not found: get V2 dashboard team/platform/operations/dashboard"),
+        ),
+      );
+
+      const tool = createUpdateDashboardToolFactory(makeRegistry())({} as never);
+      const result = await tool!.execute("call-v2-variables-readback-unknown", {
+        operation: "update_variables_v2",
+        namespace: "team/platform",
+        name: "operations/dashboard",
+        variables: [{ kind: "QueryVariable", spec: { name: "cluster" } }],
+      });
+
+      const parsed = parse(result);
+      expect(parsed.error).toContain("PUT succeeded");
+      expect(parsed.error).toContain("outcome is unknown");
+      expect(parsed.error).toContain("read-only verification");
+      expect(parsed.error).not.toContain("Failed to update V2 dashboard variables");
     });
   });
 

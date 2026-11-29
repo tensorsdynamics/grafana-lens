@@ -30,7 +30,7 @@ describe("parseConfig — legacy single instance", () => {
     expect(config.grafana.instances["default"].url).toBe("http://localhost:3000");
     expect(config.grafana.instances["default"].apiKey).toBe("glsa_test");
     expect(config.grafana.instances["default"].orgId).toBe(1);
-    expect(config.metrics?.enabled).toBe(true);
+    expect(config.metrics?.enabled).toBe(false);
     expect(config.otlp?.endpoint).toBeUndefined();
     expect(config.proactive?.enabled).toBe(false);
     expect(config.proactive?.costAlertThreshold).toBe(5.0);

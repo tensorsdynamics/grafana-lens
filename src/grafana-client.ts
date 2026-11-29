@@ -26,6 +26,27 @@ export type GrafanaClientOptions = {
   orgId?: number;
 };
 
+/**
+ * The PUT completed, but the mandatory GET readback did not. The server may
+ * have applied the update, so callers must verify with a read-only GET before
+ * retrying instead of reporting a definite update failure.
+ */
+export class DashboardV2ReadbackError extends Error {
+  readonly putSucceeded = true;
+  readonly namespace: string;
+  readonly dashboardName: string;
+
+  constructor(namespace: string, dashboardName: string, _cause: unknown) {
+    super(
+      `V2 dashboard PUT succeeded but mandatory GET readback failed for ${namespace}/${dashboardName}; ` +
+      `update outcome is unknown and requires read-only verification`,
+    );
+    this.name = "DashboardV2ReadbackError";
+    this.namespace = namespace;
+    this.dashboardName = dashboardName;
+  }
+}
+
 export type DashboardCreateRequest = {
   dashboard: Record<string, unknown>;
   folderUid?: string;
@@ -336,8 +357,12 @@ export class GrafanaClient {
   private baseUrl: string;
   private headers: Record<string, string>;
   private url: string;
+  private dashboardNamespace: string;
+  private apiKey: string;
 
   constructor(opts: GrafanaClientOptions) {
+    this.apiKey = opts.apiKey;
+    this.dashboardNamespace = !opts.orgId || opts.orgId === 1 ? "default" : `org-${opts.orgId}`;
     this.baseUrl = opts.url;
     this.url = opts.url;
     this.headers = {
@@ -350,6 +375,28 @@ export class GrafanaClient {
   /** Public getter for the instance URL (used by GrafanaClientRegistry). */
   getUrl(): string {
     return this.url;
+  }
+
+  /** No upstream response text or exception causes cross the client boundary. */
+  private safeMessage(message: string): string {
+    const redacted = this.apiKey ? message.split(this.apiKey).join("[REDACTED]") : message;
+    return redacted
+      .replace(/authorization["']?\s*[:=]\s*[^\r\n]*/gi, "[REDACTED HEADER]")
+      .replace(/bearer\s+[^\s,;"']+/gi, "[REDACTED HEADER]")
+      .slice(0, 512);
+  }
+
+  private safeError(message: string): Error {
+    return new Error(this.safeMessage(message));
+  }
+
+  private async readResponse<T>(res: Response, read: () => Promise<T>): Promise<T> {
+    try {
+      return await read();
+    } catch {
+      // JSON parser and stream errors can quote the raw response body.
+      throw this.safeError(`Grafana response read failed (HTTP ${res.status})`);
+    }
   }
 
   private buildDashboardV2Path(namespace: string, name: string): string {
@@ -371,10 +418,10 @@ export class GrafanaClient {
       return await fetch(url, { ...init, signal: controller.signal });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
-        throw new Error(`Grafana request timed out after ${timeoutMs}ms — is Grafana running at ${this.url}?`);
+        throw this.safeError(`Grafana request timed out after ${timeoutMs}ms`);
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(`Grafana request failed: ${msg}`);
+      // Fetch exceptions may contain request headers, credentials or URL userinfo.
+      throw this.safeError("Grafana request failed (transport)");
     } finally {
       clearTimeout(timer);
     }
@@ -386,18 +433,42 @@ export class GrafanaClient {
    * update_dashboard tool calls under the hood.
    */
   async createDashboard(req: DashboardCreateRequest): Promise<DashboardCreateResponse> {
+    // Never let classic API flatten an existing V2 dashboard. A failed
+    // preflight is not proof that classic writes are safe.
+    if (req.dashboard.id && !req.dashboard.uid) throw this.safeError("Existing dashboard requires uid for V2 safety preflight.");
+    if (containsTabsLayout(req.dashboard)) {
+      throw this.safeError("TabsLayout requires the V2 resource API; classic dashboard writes are forbidden.");
+    }
+    if (typeof req.dashboard.uid === "string" && req.dashboard.uid) {
+      const path = this.buildDashboardV2Path(this.dashboardNamespace, req.dashboard.uid);
+      const probe = await this.fetchWithTimeout(`${this.baseUrl}/${path}`, { method: "GET", headers: this.headers });
+      if (probe.ok) {
+        const raw = await this.readResponse(probe, () => probe.json());
+        if (!raw?.spec || !raw.spec.layout) throw this.safeError("Cannot verify V2 layout; classic write refused.");
+        if (containsTabsLayout(raw.spec.layout)) throw this.safeError("Existing TabsLayout requires update_layout_v2; classic write refused.");
+      } else if (probe.status === 404) {
+        // A stable UID may be a new dashboard. Only confirmed nonexistence
+        // permits creation when the V2 item is missing.
+        const classic = await this.fetchWithTimeout(`${this.baseUrl}/api/dashboards/uid/${encodeURIComponent(req.dashboard.uid)}`, { method: "GET", headers: this.headers });
+        if (classic.status !== 404) throw this.safeError("Cannot verify existing dashboard V2 layout; classic write refused.");
+      } else {
+        throw this.safeError(`Cannot verify V2 layout (HTTP ${probe.status}); classic write refused.`);
+      }
+    }
     const res = await this.fetchWithTimeout(`${this.baseUrl}/api/dashboards/db`, {
       method: "POST",
       headers: this.headers,
-      body: JSON.stringify(req),
+      // Never allow Grafana to resolve a title collision to a different UID,
+      // including deletion/recreation races after preflight. Existing classic
+      // updates use their fetched version; conflicts must be read and retried.
+      body: JSON.stringify({ ...req, dashboard: { ...req.dashboard, id: undefined }, overwrite: false }),
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("create dashboard", res.status, body);
+      throw this.classifyError("create dashboard", res.status);
     }
 
-    return (await res.json()) as DashboardCreateResponse;
+    return (await this.readResponse(res, () => res.json())) as DashboardCreateResponse;
   }
 
   /**
@@ -422,11 +493,10 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("search dashboards", res.status, body);
+      throw this.classifyError("search dashboards", res.status);
     }
 
-    return (await res.json()) as DashboardSearchResult[];
+    return (await this.readResponse(res, () => res.json())) as DashboardSearchResult[];
   }
 
   /**
@@ -438,11 +508,10 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`get dashboard by uid ${uid}`, res.status, body);
+      throw this.classifyError(`get dashboard by uid ${uid}`, res.status);
     }
 
-    return (await res.json()) as Record<string, unknown>;
+    return (await this.readResponse(res, () => res.json())) as Record<string, unknown>;
   }
 
   /**
@@ -459,11 +528,10 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`get V2 dashboard ${namespace}/${name}`, res.status, body);
+      throw this.classifyError(`get V2 dashboard ${namespace}/${name}`, res.status);
     }
 
-    return (await res.json()) as DashboardV2Resource;
+    return (await this.readResponse(res, () => res.json())) as DashboardV2Resource;
   }
 
   /**
@@ -479,17 +547,17 @@ export class GrafanaClient {
   ): Promise<DashboardV2Resource> {
     const resourceVersion = resource?.metadata?.resourceVersion;
     if (typeof resourceVersion !== "string" || resourceVersion.trim() === "") {
-      throw new Error(
+      throw this.safeError(
         `Grafana V2 dashboard replace requires metadata.resourceVersion (${namespace}/${name})`,
       );
     }
 
     if (resource?.status === undefined) {
-      throw new Error(`Grafana V2 dashboard replace requires status (${namespace}/${name})`);
+      throw this.safeError(`Grafana V2 dashboard replace requires status (${namespace}/${name})`);
     }
 
     if (resource?.metadata?.name !== name) {
-      throw new Error(
+      throw this.safeError(
         `Grafana V2 dashboard replace name mismatch: route uses '${name}' but resource metadata.name is '${String(resource?.metadata?.name)}'`,
       );
     }
@@ -502,11 +570,14 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`replace V2 dashboard ${namespace}/${name}`, res.status, body);
+      throw this.classifyError(`replace V2 dashboard ${namespace}/${name}`, res.status);
     }
 
-    return this.getDashboardV2(namespace, name);
+    try {
+      return await this.getDashboardV2(namespace, name);
+    } catch (err) {
+      throw new DashboardV2ReadbackError(this.safeMessage(namespace), this.safeMessage(name), undefined);
+    }
   }
 
   /**
@@ -546,11 +617,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyRenderError(dashboardUid, panelId, res.status, body);
+      throw this.classifyRenderError(dashboardUid, panelId, res.status);
     }
 
-    return res.arrayBuffer();
+    return this.readResponse(res, () => res.arrayBuffer());
   }
 
   /**
@@ -573,11 +643,10 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("create snapshot", res.status, body);
+      throw this.classifyError("create snapshot", res.status);
     }
 
-    return (await res.json()) as SnapshotCreateResponse;
+    return (await this.readResponse(res, () => res.json())) as SnapshotCreateResponse;
   }
 
   /** Health check — validates the API key works. */
@@ -606,11 +675,10 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("list datasources", res.status, body);
+      throw this.classifyError("list datasources", res.status);
     }
 
-    return (await res.json()) as DatasourceListItem[];
+    return (await this.readResponse(res, () => res.json())) as DatasourceListItem[];
   }
 
   // ── Prometheus query methods ────────────────────────────────────────
@@ -630,11 +698,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("query prometheus", res.status, body);
+      throw this.classifyError("query prometheus", res.status);
     }
 
-    return (await res.json()) as PrometheusInstantResult;
+    return (await this.readResponse(res, () => res.json())) as PrometheusInstantResult;
   }
 
   /** Run a PromQL range query against a Prometheus datasource. */
@@ -653,11 +720,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("query prometheus range", res.status, body);
+      throw this.classifyError("query prometheus range", res.status);
     }
 
-    return (await res.json()) as PrometheusRangeResult;
+    return (await this.readResponse(res, () => res.json())) as PrometheusRangeResult;
   }
 
   /** List available metric names from a Prometheus datasource. */
@@ -671,11 +737,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("list metric names", res.status, body);
+      throw this.classifyError("list metric names", res.status);
     }
 
-    const data = (await res.json()) as PrometheusLabelValuesResult;
+    const data = (await this.readResponse(res, () => res.json())) as PrometheusLabelValuesResult;
     return data.data;
   }
 
@@ -687,11 +752,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`list label values for '${label}'`, res.status, body);
+      throw this.classifyError(`list label values for '${label}'`, res.status);
     }
 
-    const data = (await res.json()) as PrometheusLabelValuesResult;
+    const data = (await this.readResponse(res, () => res.json())) as PrometheusLabelValuesResult;
     return data.data;
   }
 
@@ -711,11 +775,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("get metric metadata", res.status, body);
+      throw this.classifyError("get metric metadata", res.status);
     }
 
-    const data = (await res.json()) as PrometheusMetadataResult;
+    const data = (await this.readResponse(res, () => res.json())) as PrometheusMetadataResult;
     return data.data;
   }
 
@@ -738,11 +801,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("query loki", res.status, body);
+      throw this.classifyError("query loki", res.status);
     }
 
-    return (await res.json()) as LokiQueryResult;
+    return (await this.readResponse(res, () => res.json())) as LokiQueryResult;
   }
 
   /** Run a LogQL range query against a Loki datasource. */
@@ -764,11 +826,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("query loki range", res.status, body);
+      throw this.classifyError("query loki range", res.status);
     }
 
-    return (await res.json()) as LokiQueryResult;
+    return (await this.readResponse(res, () => res.json())) as LokiQueryResult;
   }
 
   // ── Tempo query methods ──────────────────────────────────────────────
@@ -793,11 +854,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("search traces", res.status, body);
+      throw this.classifyError("search traces", res.status);
     }
 
-    return (await res.json()) as TempoSearchResult;
+    return (await this.readResponse(res, () => res.json())) as TempoSearchResult;
   }
 
   /** Get a full trace by trace ID. */
@@ -808,11 +868,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`get trace ${traceId}`, res.status, body);
+      throw this.classifyError(`get trace ${traceId}`, res.status);
     }
 
-    return (await res.json()) as TempoTraceResult;
+    return (await this.readResponse(res, () => res.json())) as TempoTraceResult;
   }
 
   // ── Annotation methods ──────────────────────────────────────────────
@@ -826,11 +885,10 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("create annotation", res.status, body);
+      throw this.classifyError("create annotation", res.status);
     }
 
-    return (await res.json()) as AnnotationCreateResponse;
+    return (await this.readResponse(res, () => res.json())) as AnnotationCreateResponse;
   }
 
   /** Query annotations with optional filters. */
@@ -850,11 +908,10 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("get annotations", res.status, body);
+      throw this.classifyError("get annotations", res.status);
     }
 
-    return (await res.json()) as Annotation[];
+    return (await this.readResponse(res, () => res.json())) as Annotation[];
   }
 
   // ── Alert rule methods ──────────────────────────────────────────────
@@ -877,11 +934,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("create alert rule", res.status, body);
+      throw this.classifyError("create alert rule", res.status);
     }
 
-    return (await res.json()) as AlertRule;
+    return (await this.readResponse(res, () => res.json())) as AlertRule;
   }
 
   /** List all alert rules. */
@@ -892,11 +948,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("list alert rules", res.status, body);
+      throw this.classifyError("list alert rules", res.status);
     }
 
-    return (await res.json()) as AlertRule[];
+    return (await this.readResponse(res, () => res.json())) as AlertRule[];
   }
 
   /** Delete an alert rule by UID. */
@@ -910,8 +965,7 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`delete alert rule ${uid}`, res.status, body);
+      throw this.classifyError(`delete alert rule ${uid}`, res.status);
     }
   }
 
@@ -926,11 +980,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("get alert rule states", res.status, body);
+      throw this.classifyError("get alert rule states", res.status);
     }
 
-    const json = (await res.json()) as {
+    const json = (await this.readResponse(res, () => res.json())) as {
       data: {
         groups: Array<{
           rules: Array<{
@@ -974,11 +1027,10 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("create folder", res.status, body);
+      throw this.classifyError("create folder", res.status);
     }
 
-    return (await res.json()) as Folder;
+    return (await this.readResponse(res, () => res.json())) as Folder;
   }
 
   /** List folders. */
@@ -988,11 +1040,10 @@ export class GrafanaClient {
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("list folders", res.status, body);
+      throw this.classifyError("list folders", res.status);
     }
 
-    return (await res.json()) as Folder[];
+    return (await this.readResponse(res, () => res.json())) as Folder[];
   }
 
   // ── Contact point methods ───────────────────────────────────────────
@@ -1005,11 +1056,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("list contact points", res.status, body);
+      throw this.classifyError("list contact points", res.status);
     }
 
-    return (await res.json()) as ContactPoint[];
+    return (await this.readResponse(res, () => res.json())) as ContactPoint[];
   }
 
   /** Create a contact point (webhook, email, etc.). */
@@ -1027,11 +1077,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("create contact point", res.status, body);
+      throw this.classifyError("create contact point", res.status);
     }
 
-    return (await res.json()) as ContactPoint;
+    return (await this.readResponse(res, () => res.json())) as ContactPoint;
   }
 
   /** Update an existing contact point by UID. */
@@ -1049,8 +1098,7 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`update contact point ${uid}`, res.status, body);
+      throw this.classifyError(`update contact point ${uid}`, res.status);
     }
   }
 
@@ -1068,8 +1116,7 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`delete contact point ${uid}`, res.status, body);
+      throw this.classifyError(`delete contact point ${uid}`, res.status);
     }
   }
 
@@ -1081,11 +1128,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("get notification policies", res.status, body);
+      throw this.classifyError("get notification policies", res.status);
     }
 
-    return (await res.json()) as NotificationPolicyTree;
+    return (await this.readResponse(res, () => res.json())) as NotificationPolicyTree;
   }
 
   /** Update the full notification policy tree. */
@@ -1103,8 +1149,7 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("update notification policies", res.status, body);
+      throw this.classifyError("update notification policies", res.status);
     }
   }
 
@@ -1121,11 +1166,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`delete dashboard ${uid}`, res.status, body);
+      throw this.classifyError(`delete dashboard ${uid}`, res.status);
     }
 
-    return (await res.json()) as { title: string };
+    return (await this.readResponse(res, () => res.json())) as { title: string };
   }
 
   // ── Alertmanager silence methods ───────────────────────────────────
@@ -1157,11 +1201,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("create silence", res.status, body);
+      throw this.classifyError("create silence", res.status);
     }
 
-    return (await res.json()) as { silenceID: string };
+    return (await this.readResponse(res, () => res.json())) as { silenceID: string };
   }
 
   /** List all silences. */
@@ -1179,11 +1222,10 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError("list silences", res.status, body);
+      throw this.classifyError("list silences", res.status);
     }
 
-    return (await res.json()) as Array<{
+    return (await this.readResponse(res, () => res.json())) as Array<{
       id: string;
       status: { state: string };
       matchers: Array<{ name: string; value: string; isRegex: boolean }>;
@@ -1204,8 +1246,7 @@ export class GrafanaClient {
     );
 
     if (!res.ok) {
-      const body = await res.text();
-      throw this.classifyError(`delete silence ${silenceId}`, res.status, body);
+      throw this.classifyError(`delete silence ${silenceId}`, res.status);
     }
   }
 
@@ -1214,45 +1255,44 @@ export class GrafanaClient {
     uid: string,
     panelId: number,
     status: number,
-    body: string,
   ): Error {
     switch (status) {
       case 404:
-        return new Error(
+        return this.safeError(
           `Panel or dashboard not found (uid: ${uid}, panel: ${panelId})`,
         );
       case 401:
       case 403:
-        return new Error(
+        return this.safeError(
           "Grafana authentication failed — check your service account token",
         );
       case 502:
-        return new Error(
+        return this.safeError(
           "Grafana Image Renderer not available — ensure the Image Renderer plugin is installed. See https://grafana.com/docs/grafana/latest/setup-grafana/image-rendering/",
         );
       default:
-        return new Error(`Grafana render error ${status}: ${body}`);
+        return this.safeError(`Grafana render error HTTP ${status}`);
     }
   }
 
   /** Classify general API errors with actionable messages. */
-  private classifyError(operation: string, status: number, body: string): Error {
+  private classifyError(operation: string, status: number): Error {
     switch (status) {
       case 401:
       case 403:
-        return new Error(
+        return this.safeError(
           `Grafana authentication failed — check your service account token (${operation})`,
         );
       case 404:
-        return new Error(`Not found: ${operation}`);
+        return this.safeError(`Not found: ${operation}`);
       case 409:
-        return new Error(`Resource already exists (${operation}) — use a different name or update the existing one`);
+        return this.safeError(`Resource already exists (${operation}) — use a different name or update the existing one`);
       case 422:
-        return new Error(`Validation error (${operation}): ${body} — check parameter formats`);
+        return this.safeError(`Validation error HTTP ${status} (${operation}) — check parameter formats`);
       case 429:
-        return new Error(`Rate limited (${operation}) — wait a moment and retry`);
+        return this.safeError(`Rate limited (${operation}) — wait a moment and retry`);
       default:
-        return new Error(`Grafana API error ${status} (${operation}): ${body}`);
+        return this.safeError(`Grafana API error HTTP ${status} (${operation})`);
     }
   }
 }
@@ -1335,4 +1375,12 @@ export function parseDateMathToMs(time: string): number {
 /** Escape special regex characters in user input for safe use in Prometheus match[] selectors. */
 export function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+
+// Inspect nested layouts as well as a direct V2 spec. Does not mutate input.
+function containsTabsLayout(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (!Array.isArray(value) && (value as Record<string, unknown>).kind === "TabsLayout") return true;
+  return Object.values(value).some(containsTabsLayout);
 }

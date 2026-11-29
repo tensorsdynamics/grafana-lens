@@ -227,7 +227,7 @@ For more control, add the plugin config to `~/.openclaw/openclaw.json`:
             "orgId": 1                             // optional, default 1
           },
           "metrics": {
-            "enabled": true                        // enable OTLP telemetry (default: true)
+            "enabled": true                        // enable OTLP telemetry (default: false, opt-in)
           },
           "otlp": {
             "endpoint": "http://localhost:4318/v1/metrics",  // OTLP collector endpoint

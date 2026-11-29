@@ -311,7 +311,7 @@ export function parseConfig(raw?: Record<string, unknown>): GrafanaLensConfig & 
   return {
     grafana: grafanaNormalized,
     metrics: {
-      enabled: (raw?.metrics as Record<string, unknown>)?.enabled !== false,
+      enabled: (raw?.metrics as Record<string, unknown>)?.enabled === true,
     },
     otlp: {
       endpoint: otlpEndpoint,

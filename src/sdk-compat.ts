@@ -150,6 +150,24 @@ export function clearGlobalSingletonForTests(key: symbol): void {
   delete store[key];
 }
 
+/**
+ * Allow fallback only for the requested SDK entry itself. A transitive missing
+ * dependency, evaluation failure or malformed module must remain a hard error.
+ * Node exposes missing export paths in the message and missing files in url.
+ */
+export function isExactMissingSdkImport(error: unknown, specifier: string): boolean {
+  if (!error || typeof error !== "object") return false;
+  const { code, message, url } = error as { code?: string; message?: string; url?: string };
+  if (code === "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+    const subpath = "./" + specifier.slice("openclaw/".length);
+    return typeof message === "string" && message.includes(`Package subpath '${subpath}'`);
+  }
+  if (code !== "ERR_MODULE_NOT_FOUND") return false;
+  // An absent package or one of its dependencies is not an absent exact entry.
+  const suffix = "/openclaw/dist/" + specifier.slice("openclaw/".length) + ".js";
+  return typeof url === "string" && new URL(url).pathname.endsWith(suffix);
+}
+
 // ── SDK hook resolution (dynamic import fallback) ─────────────────
 
 export type DiagnosticHooks = {
@@ -222,6 +240,9 @@ export async function resolveDiagnosticHooks(
   for (const p of paths) {
     try {
       const m: Record<string, unknown> = await import(p);
+      if (typeof m.onDiagnosticEvent !== "function") {
+        throw new Error(`SDK entry ${p} does not export onDiagnosticEvent`);
+      }
       if (typeof m.onDiagnosticEvent === "function") {
         if (!hooks.onDiagnosticEvent) {
           logger?.debug?.(`grafana-lens: sdk-compat: resolved onDiagnosticEvent from ${p}`);
@@ -239,6 +260,7 @@ export async function resolveDiagnosticHooks(
         hooks.registerLogTransport ??= m.registerLogTransport as DiagnosticHooks["registerLogTransport"];
       }
     } catch (err) {
+      if (!isExactMissingSdkImport(err, p)) throw err;
       const code = (err as NodeJS.ErrnoException)?.code ?? "import-error";
       const rawMsg = getErrorMessage(err);
       const msg = rawMsg.length > 200 ? `${rawMsg.slice(0, 197)}...` : rawMsg;

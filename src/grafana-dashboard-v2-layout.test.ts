@@ -29,7 +29,7 @@ describe("grafana-dashboard-v2-layout", () => {
                         title: "01 Обзор",
                         layout: {
                           kind: "ElementReference",
-                          spec: { name: "overview" },
+                          name: "overview",
                         },
                       },
                     },
@@ -43,7 +43,7 @@ describe("grafana-dashboard-v2-layout", () => {
                             items: [
                               {
                                 kind: "ElementReference",
-                                spec: { name: "api-latency" },
+                                name: "api-latency",
                               },
                             ],
                           },
@@ -161,11 +161,11 @@ describe("grafana-dashboard-v2-layout", () => {
         items: [
           {
             kind: "ElementReference",
-            spec: { name: "known" },
+            name: "known",
           },
           {
             kind: "ElementReference",
-            spec: { name: "missing" },
+            name: "missing",
           },
         ],
       },
@@ -174,5 +174,45 @@ describe("grafana-dashboard-v2-layout", () => {
     expect(() => validateDashboardV2Layout(layout, { known: {} })).toThrow(
       /missing from resource\.spec\.elements: missing/,
     );
+  });
+
+  test("rejects ElementReference fallback names and malformed top-level names", () => {
+    const layouts = [
+      { kind: "ElementReference" },
+      { kind: "ElementReference", name: 42 },
+      { kind: "ElementReference", name: "" },
+      { kind: "ElementReference", name: " known" },
+      { kind: "ElementReference", name: "known " },
+      { kind: "ElementReference", spec: { elementName: "known" } },
+      { kind: "ElementReference", spec: { name: "known" } },
+    ];
+
+    for (const layout of layouts) {
+      expect(() => validateDashboardV2Layout(layout, { known: {} })).toThrow(
+        /must have a non-empty canonical top-level string name/,
+      );
+    }
+  });
+
+  test("accepts the raw Grafana ElementReference shape", () => {
+    const result = validateDashboardV2Layout(
+      { kind: "ElementReference", name: "known" },
+      { known: { kind: "Panel" } },
+    );
+
+    expect(result.audit.elementReferenceCount).toBe(1);
+    expect(result.audit.missingElementReferences).toEqual([]);
+  });
+
+  test("rejects non-canonical and duplicate-normalized element keys", () => {
+    expect(() => validateDashboardV2Layout(
+      { kind: "ElementReference", name: "known" },
+      { " known": {} },
+    )).toThrow(/spec\.elements key .*not canonical/);
+
+    expect(() => validateDashboardV2Layout(
+      { kind: "ElementReference", name: "known" },
+      Object.assign({ known: {} }, { " known": {} }),
+    )).toThrow(/duplicate normalized key|not canonical/);
   });
 });

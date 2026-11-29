@@ -295,8 +295,8 @@ export function createDashboardToolFactory(registry: GrafanaClientRegistry) {
         },
         overwrite: {
           type: "boolean",
-          description: "Whether to overwrite if a dashboard with the same title exists.",
-          default: true,
+          description: "Classic writes enforce version checks and never overwrite by title. Use a verified UID and current version for updates.",
+          default: false,
         },
       },
     },
@@ -306,7 +306,7 @@ export function createDashboardToolFactory(registry: GrafanaClientRegistry) {
       const title = readStringParam(params, "title");
       const folderUid = readStringParam(params, "folderUid");
       const dashboard = params.dashboard as Record<string, unknown> | undefined;
-      const overwrite = typeof params.overwrite === "boolean" ? params.overwrite : true;
+      const overwrite = typeof params.overwrite === "boolean" ? params.overwrite : false;
 
       let dashboardJson: Record<string, unknown>;
 
@@ -336,7 +336,7 @@ export function createDashboardToolFactory(registry: GrafanaClientRegistry) {
         dashboardJson.uid = AI_TEMPLATE_UIDS[template];
       }
 
-      // Ensure dashboard has no ID (so Grafana creates a new one or matches by title)
+      // UID is the identity; never let a numeric ID select a different dashboard.
       delete dashboardJson.id;
 
       // Auto-assign sequential panel IDs where missing — Grafana does not auto-assign them,

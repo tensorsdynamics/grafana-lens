@@ -5,3 +5,7 @@ src/version.ts
 .env
 .DS_Store
 toolVerifyLoop/
+
+node_modules
+
+.package-smoke/

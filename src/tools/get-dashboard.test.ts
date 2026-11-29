@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 
 // ── Hoisted mocks ────────────────────────────────────────────────────
 
+const getDashboardV2Mock = vi.hoisted(() => vi.fn());
 const getDashboardMock = vi.hoisted(() => vi.fn());
 const dashboardUrlMock = vi.hoisted(() => vi.fn((uid: string) => `http://localhost:3000/d/${uid}`));
 const listDatasourcesMock = vi.hoisted(() => vi.fn());
@@ -12,6 +13,7 @@ const queryLokiRangeMock = vi.hoisted(() => vi.fn());
 vi.mock("../grafana-client.js", () => ({
   GrafanaClient: class {
     getDashboard = getDashboardMock;
+    getDashboardV2 = getDashboardV2Mock;
     dashboardUrl = dashboardUrlMock;
     listDatasources = listDatasourcesMock;
     queryPrometheus = queryPrometheusMock;
@@ -618,4 +620,18 @@ describe("grafana_get_dashboard tool", () => {
     // Should have queried with the default datasource UID
     expect(queryPrometheusMock).toHaveBeenCalledWith("prom-1", "up");
   });
+});
+
+
+test("rawV2 returns opaque layout and queries without classic reads or query execution", async () => {
+  const resource = { spec: { layout: { kind: "TabsLayout" }, elements: { a: { query: "preserve-me" } } }, metadata: { resourceVersion: "7" } };
+  getDashboardV2Mock.mockResolvedValueOnce(resource);
+  getDashboardMock.mockClear();
+  queryPrometheusMock.mockClear();
+  const tool = createGetDashboardToolFactory(makeRegistry())({});
+  const result = await tool.execute("raw-v2", { rawV2: true, namespace: "default", name: "tabs", audit: true });
+  expect(result.details).toEqual({ status: "success", resource });
+  expect(getDashboardV2Mock).toHaveBeenCalledWith("default", "tabs");
+  expect(getDashboardMock).not.toHaveBeenCalled();
+  expect(queryPrometheusMock).not.toHaveBeenCalled();
 });
